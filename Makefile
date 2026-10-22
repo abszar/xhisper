@@ -15,7 +15,7 @@ APP_SOURCES = $(wildcard macos/*.swift)
 # separate library the app hands to /usr/bin/perl. See macos/media/.
 MEDIA_SOURCES = macos/media/XhisperMedia.swift
 MEDIA_LIB = $(APP)/Contents/Frameworks/libXhisperMedia.dylib
-LOGIC_SOURCES = macos/Runtime.swift macos/LevelMeter.swift macos/HistoryStore.swift macos/HistoryLayout.swift macos/PillLayout.swift macos/HotkeyLogic.swift
+LOGIC_SOURCES = macos/Runtime.swift macos/LevelMeter.swift macos/HistoryStore.swift macos/HistoryLayout.swift macos/PillLayout.swift macos/HotkeyLogic.swift macos/MenuBarLogic.swift
 SWIFTFLAGS = -O -swift-version 5 -target $(shell uname -m)-apple-macos13.0
 # A stable signature keeps the Accessibility / Input Monitoring grants across
 # rebuilds; ad-hoc (-) changes identity each time. See macos/make-cert.sh.
@@ -23,6 +23,8 @@ SIGN_ID := $(shell security find-identity -v -p codesigning 2>/dev/null | grep -
 INSTALL_USER ?= $(or $(SUDO_USER),$(shell stat -f %Su /dev/console))
 INSTALL_HOME = $(shell dscl . -read /Users/$(INSTALL_USER) NFSHomeDirectory | awk '{print $$2}')
 AGENT = io.github.abszar.xhisper.hotkey
+# The menu bar button (Xhisper menubar), its own process and agent.
+MENUBAR_AGENT = io.github.abszar.xhisper.menubar
 APPLICATIONS = $(DESTDIR)/Applications
 
 all: $(APP_BIN)
@@ -52,6 +54,7 @@ install:
 	install -m 755 xhisper.sh $(DESTDIR)$(BINDIR)/xhisper
 	install -m 755 xhisper-learn $(DESTDIR)$(BINDIR)/xhisper-learn
 	-launchctl bootout gui/$$(id -u $(INSTALL_USER))/$(AGENT) 2>/dev/null
+	-launchctl bootout gui/$$(id -u $(INSTALL_USER))/$(MENUBAR_AGENT) 2>/dev/null
 	rm -rf $(APPLICATIONS)/Xhisper.app
 	ditto $(APP) $(APPLICATIONS)/Xhisper.app
 	for sub in notify history hotkey; do \
@@ -60,11 +63,14 @@ install:
 	done
 	install -d -o $(INSTALL_USER) $(INSTALL_HOME)/Library/LaunchAgents
 	install -m 644 -o $(INSTALL_USER) macos/$(AGENT).plist $(INSTALL_HOME)/Library/LaunchAgents/$(AGENT).plist
+	install -m 644 -o $(INSTALL_USER) macos/$(MENUBAR_AGENT).plist $(INSTALL_HOME)/Library/LaunchAgents/$(MENUBAR_AGENT).plist
 	launchctl bootstrap gui/$$(id -u $(INSTALL_USER)) $(INSTALL_HOME)/Library/LaunchAgents/$(AGENT).plist
+	launchctl bootstrap gui/$$(id -u $(INSTALL_USER)) $(INSTALL_HOME)/Library/LaunchAgents/$(MENUBAR_AGENT).plist
 
 uninstall:
 	-launchctl bootout gui/$$(id -u $(INSTALL_USER))/$(AGENT) 2>/dev/null
-	rm -f $(INSTALL_HOME)/Library/LaunchAgents/$(AGENT).plist
+	-launchctl bootout gui/$$(id -u $(INSTALL_USER))/$(MENUBAR_AGENT) 2>/dev/null
+	rm -f $(INSTALL_HOME)/Library/LaunchAgents/$(AGENT).plist $(INSTALL_HOME)/Library/LaunchAgents/$(MENUBAR_AGENT).plist
 	rm -rf $(APPLICATIONS)/Xhisper.app
 	rm -f $(DESTDIR)$(BINDIR)/xhisper $(DESTDIR)$(BINDIR)/xhisper-learn
 	rm -f $(DESTDIR)$(BINDIR)/xhisper-notify $(DESTDIR)$(BINDIR)/xhisper-history $(DESTDIR)$(BINDIR)/xhisper-hotkey

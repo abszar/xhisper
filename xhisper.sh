@@ -130,8 +130,8 @@ for arg in "$@"; do
       exit 0
       ;;
     --send)
-      # Stop like --stop, and press Enter right after the paste (the tray
-      # button's double click: dictate a chat message and send it).
+      # Stop like --stop, and press Enter right after the paste (the tray /
+      # menu bar button's "Stop and send": dictate a chat message and send it).
       touch "$SUBMITFILE" "$STOPFILE"
       exit 0
       ;;
@@ -1629,7 +1629,13 @@ paste "$PASTE_TEXT" "$IS_TERMINAL"
 if [ -f "$SUBMITFILE" ]; then
   rm -f "$SUBMITFILE"
   if [ "$OS" = "Darwin" ]; then
-    log_line "Send: Enter after the paste is not supported on macOS yet"
+    sleep 0.3
+    "$XHISPER_APP" key return
+    case $? in
+      0) log_line "Send: pressed Return after the paste" ;;
+      2) log_line "Send: Return not sent, Xhisper has no Accessibility permission" ;;
+      *) log_line "Send: Return not sent (Xhisper key return failed)" ;;
+    esac
   else
     sleep 0.3
     "$XHISPERTOOL" type $'\n'

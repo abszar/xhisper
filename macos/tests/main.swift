@@ -368,6 +368,38 @@ check(PillHandoff.accepted(PillHandoff.ack(state: "error", accepted: true), for:
 check(splitNotice("Learned: Kubernetes") == ("Learned", ["Kubernetes"]) && splitNotice("Learned: a, b").words == ["a", "b"]
       && splitNotice("Could not unlearn") == ("Could not unlearn", []), "learned notice: prefix and words")
 
+// --- MenuBarLogic ---
+check(menuBarState(pipelineLive: false, wavAge: 0.1) == .idle, "menu bar: no live run is idle")
+check(menuBarState(pipelineLive: true, wavAge: 0.2) == .recording, "menu bar: growing WAV is recording")
+check(menuBarState(pipelineLive: true, wavAge: 0.9) == .working, "menu bar: stale WAV is working")
+check(menuBarState(pipelineLive: true, wavAge: nil) == .working, "menu bar: no WAV yet is working")
+let xhArgs: (pid_t) -> [String] = { _ in ["/bin/bash", "/usr/local/bin/xhisper", "--toggle"] }
+check(xhisperRunLive(pidText: "123 1000\n", now: 1500, alive: { _ in true }, args: xhArgs), "run live: fresh xhisper pid")
+check(!xhisperRunLive(pidText: "123 1000\n", now: 1000 + 1801, alive: { _ in true }, args: xhArgs), "run live: wedged after 1800 s")
+check(!xhisperRunLive(pidText: "123 1000", now: 1500, alive: { _ in false }, args: xhArgs), "run live: dead pid")
+check(!xhisperRunLive(pidText: "123 1000", now: 1500, alive: { _ in true }, args: { _ in ["/usr/bin/vim"] }), "run live: recycled pid")
+check(!xhisperRunLive(pidText: nil, now: 1500, alive: { _ in true }, args: xhArgs)
+      && !xhisperRunLive(pidText: "junk", now: 1500, alive: { _ in true }, args: xhArgs), "run live: missing or bad pid file")
+check(xhisperRunLive(pidText: "123", now: 1500, alive: { _ in true }, args: xhArgs), "run live: pid without epoch")
+check(menuBarAction(.plain, live: false, sendAlways: false) == .toggle
+      && menuBarAction(.plain, live: true, sendAlways: false) == .toggle, "click: plain toggles")
+check(menuBarAction(.plain, live: false, sendAlways: true) == .toggle, "click: a starting click never sends")
+check(menuBarAction(.plain, live: true, sendAlways: true) == .send, "click: send every time turns a stop into a send")
+check(menuBarAction(.send, live: true, sendAlways: false) == .send
+      && menuBarAction(.send, live: false, sendAlways: false) == .toggle, "click: Option-click sends a live run, starts otherwise")
+check(menuBarAction(.menu, live: true, sendAlways: true) == .showMenu, "click: right click opens the menu")
+var clickGuard = ClickGuard()
+check(clickGuard.accept(at: 10) && !clickGuard.accept(at: 10.2) && clickGuard.accept(at: 10.4), "click guard: 0.35 s debounce")
+let traySettings = tmpRoot + "/state/xhisper/tray.json"
+check(TraySettings.path(["XDG_STATE_HOME": "/s"]) == "/s/xhisper/tray.json"
+      && TraySettings.path([:]).hasSuffix("/.local/state/xhisper/tray.json"), "tray settings path (same as Linux)")
+check(!TraySettings.sendAlways(traySettings), "tray settings: off when missing")
+try? FileManager.default.createDirectory(atPath: tmpRoot + "/state/xhisper", withIntermediateDirectories: true)
+try? "{\"other\": 1}".write(toFile: traySettings, atomically: true, encoding: .utf8)
+check(TraySettings.setSendAlways(true, traySettings) && TraySettings.sendAlways(traySettings)
+      && (TraySettings.load(traySettings)["other"] as? Int) == 1, "tray settings: saved, other keys kept")
+check(TraySettings.setSendAlways(false, traySettings) && !TraySettings.sendAlways(traySettings), "tray settings: unticked")
+
 try? FileManager.default.removeItem(atPath: tmpRoot)
 print(failures == 0 ? "selftest: all passed" : "selftest: \(failures) failed")
 exit(failures == 0 ? 0 : 1)

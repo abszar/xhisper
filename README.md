@@ -55,7 +55,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 | Smart spacing between dictations (`smart-spacing`) | ✅ AT-SPI (GTK field, Tilix, Chrome textarea: empty field, after ".", after a space and "("; a later fix is still learned); last-paste fallback ✅ for unreadable fields (same app within 2 min, not another app, not after 2 min). Chrome ✅ re-tested 2026-10-12 after the stale-document fix: claude.ai composer (one space after "finished?", none on an empty new paragraph or in an empty composer), Gmail body (same three), plain textarea (empty, after "?", new line, after "("); GTK Text Editor and Tilix unchanged ✅ | ✅ TextEdit (empty field, after ".", after a space and "("; a later fix is still learned), Chrome (address bar, claude.ai rich editor: one space after text, none on an empty new line); cmux ✅ via the last-paste fallback (its terminal exposes no text, so no learning there) |
 | Silent recordings discarded, even with a hotkey click in them (`min-speech-seconds`) | ✅ real microphone (TONOR, Alt → Ctrl toggle): 5.5 s of silence with the hotkey clicks discarded (Voiced 0.24 s), "yes" kept (0.51 s), a sentence kept (1.41 s); test files ✅ (silence, noise, one or two clicks discarded; speech 30 dB quieter kept) | ⏳ real microphone (TONOR, Option → Control toggle): silence measured 0.00 s (discarded) and 0.30 s (kept: Whisper returned "." and it was pasted); "yes" kept (0.48 s), a sentence kept (1.02 s) |
 | Paste and Escape inside Claude Code in Terminal.app / iTerm2 | ✅ | ✅ iTerm2 (tap, hold, Escape not reaching Claude Code); Terminal.app ⏳ untested |
-| Top bar button: click to start/stop, middle click or menu to stop and send (Enter after the paste) | ✅ X11 (`xhisper-tray`, 2026-10-18: Tilix, Claude Code prompt sent with the menu and with a middle click) | ⏳ (no menu bar item yet; `--send` logs "not supported") |
+| Top bar button: click to start/stop, middle click or menu to stop and send (Enter after the paste) | ✅ X11 (`xhisper-tray`, 2026-10-18: Tilix, Claude Code prompt sent with the menu and with a middle click) | ✅ menu bar item (`Xhisper menubar`, 2026-10-19 in TextEdit: click to start/stop, *Send with Enter every time*, a silent run, middle click to stop and send; Option-click and Control-click recognised). Return after the paste: `Xhisper key return`. A Claude Code prompt in iTerm2 not tried yet |
 | Background video / music paused while recording, resumed after (`pause-media`) | ⏳ `playerctl` (MPRIS) branch written, untested | ✅ Now Playing through MediaRemote inside Apple-signed perl (`Xhisper media`); a YouTube tab in Chrome paused and resumed around a toggle recording, 2026-10-19 |
 | Paste keyboard repaired after a suspend left it detached | ✅ X11 (device floated with `xinput disable`: caught and daemon restarted, 2026-10-16) | — not needed (Cmd+V goes through Xhisper.app, no uinput device) |
 
@@ -214,7 +214,7 @@ git clone --depth 1 https://github.com/abszar/xhisper.git
 cd xhisper
 macos/make-cert.sh   # once: a local signing identity, so permissions survive rebuilds
 make
-sudo make install    # Xhisper.app, the scripts, and the hotkey LaunchAgent
+sudo make install    # Xhisper.app, the scripts, the hotkey and menu bar LaunchAgents
 ```
 
 `macos/make-cert.sh` asks for your login password once (it trusts the new certificate for code signing). Without it the app is signed ad hoc and macOS forgets its permissions after every rebuild.
@@ -230,6 +230,8 @@ System Settings → Privacy & Security, enable **Xhisper** in:
 
 Press **Option**, then **Control**: speak, then Option, Control again to paste. Or hold it: keep Control down (0.4 s or more) while you speak, and the recording stops when you let go.
 Escape cancels. `xhisper --history` (or double-clicking Xhisper.app) shows past dictations.
+
+Or use the **menu bar button** (the xhisper mark, started at login): click it to start dictating, click again to stop and paste. It turns coral while recording and dims while the text is transcribed. **Option-click** it (or a middle click, or right-click → *Stop and send (Return)*) to stop and press Return after the paste, which sends a chat message or a Claude Code prompt. Tick *Send with Enter every time* in the right-click menu to make every stop from the button send (kept in `~/.local/state/xhisper/tray.json`, same file as Linux). *Quit menu bar button* hides it until the next login; `launchctl kickstart gui/$(id -u)/io.github.abszar.xhisper.menubar` brings it back.
 
 The order matters: Control then Option does nothing. Shortcuts that start with Option (say Ctrl+Opt+arrow pressed Option first) also toggle a recording, so press Control first for those, same as on Linux.
 

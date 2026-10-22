@@ -8,6 +8,8 @@ import Foundation
 //   ax       focused text field as JSON, for xhisper-learn
 //   front    frontmost app: bundle id, name, window title
 //   paste    Cmd+V into the focused app
+//   key      Return into the focused app (xhisper --send)
+//   menubar  the menu bar button (LaunchAgent)
 //   media    pause / resume the Now Playing app (pause-media)
 
 // macOS otherwise quits the window/pill on its own (automatic termination).
@@ -30,9 +32,11 @@ case "hotkey": exit(Hotkey.main(rest))
 case "ax": exit(AXCommand.main(rest))
 case "front": exit(AXCommand.front())
 case "paste": exit(Paste.main(rest))
+case "key": exit(Paste.key(rest))
+case "menubar": exit(MenuBar.main(rest))
 case "media": exit(Media.main(rest))
 case "--version", "-V": print("Xhisper \(xhisperVersion)"); exit(0)
 default:
-    FileHandle.standardError.write(Data("usage: Xhisper hotkey|notify|history|ax|front|paste|media|--version\n".utf8))
+    FileHandle.standardError.write(Data("usage: Xhisper hotkey|notify|history|ax|front|paste|key|menubar|media|--version\n".utf8))
     exit(1)
 }
