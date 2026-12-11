@@ -267,6 +267,27 @@ enum HistoryLayout {
         return [("↑↓", "Move"), ("↩", pasteTarget ? "Paste" : "Copy"), ("esc", "Close")]
     }
 
+    /// Text commands the editor swallows: no tab character goes into a
+    /// dictation, from Tab, ⇧Tab or ⌥Tab (spec: Tab types nothing in the editor).
+    static let editorIgnoredCommands: Set<String> = ["insertTab:", "insertBacktab:", "insertTabIgnoringFieldEditor:"]
+
+    /// `history --snapshot FILE [--now STAMP]`, a headless check.
+    enum SnapshotRequest: Equatable { case usage, run(file: String, now: Date?) }
+
+    /// nil when no snapshot is asked for. `.usage` when FILE is missing, the
+    /// stamp is missing or unreadable, or XHISPER_HISTORY_FILE is unset: the
+    /// snapshot must never draw the user's real dictations into a PNG.
+    static func snapshotRequest(_ args: [String], env: [String: String]) -> SnapshotRequest? {
+        guard let at = args.firstIndex(of: "--snapshot") else { return nil }
+        func value(after i: Int) -> String? {
+            i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
+        }
+        guard let file = value(after: at), !(env["XHISPER_HISTORY_FILE"] ?? "").isEmpty else { return .usage }
+        guard let n = args.firstIndex(of: "--now") else { return .run(file: file, now: nil) }
+        guard let stamp = value(after: n), let date = HistoryStore.date(stamp) else { return .usage }
+        return .run(file: file, now: date)
+    }
+
     /// Toast holds in seconds (A9 §7): Saved 1.8, Learned 3.5 (paused while
     /// hovered), Could not save 6 (or until the next action), Unlearned 1.8.
     enum Toast { case saved, learned, failed, unlearned }

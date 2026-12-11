@@ -362,6 +362,22 @@ check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget:
 check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: false)) == ["↑↓ Move", "↩ Copy", "esc Close"], "footer: no paste target")
 check(hints(HistoryLayout.footerHints(editing: true, empty: false, pasteTarget: true)) == ["↩ Save", "⇧↩ New line", "esc Cancel"], "footer: editing")
 check(hints(HistoryLayout.footerHints(editing: false, empty: true, pasteTarget: true)) == ["esc Close"], "footer: empty")
+// The editor types no tab, whichever way it is asked for (⌥Tab included).
+check(["insertTab:", "insertBacktab:", "insertTabIgnoringFieldEditor:"].allSatisfy(HistoryLayout.editorIgnoredCommands.contains)
+      && !HistoryLayout.editorIgnoredCommands.contains("insertNewline:"), "editor: no tab character, newlines still handled")
+// `history --snapshot FILE [--now STAMP]`: never without FILE, never from the real history.
+let snapEnv = ["XHISPER_HISTORY_FILE": "/tmp/fixture.jsonl"]
+check(HistoryLayout.snapshotRequest(["--toggle"], env: snapEnv) == nil, "snapshot: not asked")
+check(HistoryLayout.snapshotRequest(["--snapshot"], env: snapEnv) == .usage, "snapshot: no FILE is usage")
+check(HistoryLayout.snapshotRequest(["--snapshot", "--now", "2026-12-11T10:00:00+0100"], env: snapEnv) == .usage, "snapshot: a flag is no FILE")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png"], env: [:]) == .usage
+      && HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png"], env: ["XHISPER_HISTORY_FILE": ""]) == .usage,
+      "snapshot: refused without XHISPER_HISTORY_FILE (never the real dictations)")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png"], env: snapEnv) == .run(file: "/tmp/a.png", now: nil), "snapshot: FILE")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--now", "2026-12-11T10:00:00+0100"], env: snapEnv)
+      == .run(file: "/tmp/a.png", now: HistoryStore.date("2026-12-11T10:00:00+0100")), "snapshot: FILE and --now")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--now", "bogus"], env: snapEnv) == .usage
+      && HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--now"], env: snapEnv) == .usage, "snapshot: bad or missing --now")
 check(HistoryLayout.toastHold(.saved) == 1.8 && HistoryLayout.toastHold(.learned) == 3.5
       && HistoryLayout.toastHold(.failed) == 6 && HistoryLayout.toastHold(.unlearned) == 1.8, "toast holds")
 let hlText = "Kubernetes and kubernetes, Kubernetes-ready; notKubernetes Kubernetes2 Kubernetes."

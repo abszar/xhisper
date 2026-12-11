@@ -373,8 +373,11 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The right pane follows the selection.
     func showDetail() {
         let entry = entries.indices.contains(targetIndex) ? entries[targetIndex] : nil
-        detail.show(entry, pasteAppName: pasteTarget.map { $0.localizedName ?? "the app" }, now: clock())
+        detail.show(entry, pasteAppName: pasteAppName, now: clock())
     }
+
+    /// The paste target's name for the right pane's Paste; nil: Copy is the primary.
+    var pasteAppName: String? { pasteTarget.map { $0.localizedName ?? "the app" } }
 
     // MARK: Live arrival (A7)
 
@@ -512,6 +515,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func select(_ index: Int) {
         guard !closing, editing == nil, entries.indices.contains(index) else { return }
         retryPinned = false  // a held arrival no longer pins the old selection
+        if index != targetIndex { cancelCopyClose() }  // ↩ copied the old one: stay open
         targetIndex = index
         list.select(index, reveal: true)
         showDetail()
@@ -609,9 +613,10 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     /// Editor keys (A9 §8), as text commands so input methods keep their own
-    /// Return: ↩ Save, ⇧↩ or ⌥↩ a new line, esc Cancel. Tab and ⇧Tab type
-    /// nothing: no tab character goes into a dictation.
+    /// Return: ↩ Save, ⇧↩ or ⌥↩ a new line, esc Cancel. Tab, ⇧Tab and ⌥Tab
+    /// type nothing: no tab character goes into a dictation.
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if HistoryLayout.editorIgnoredCommands.contains(NSStringFromSelector(selector)) { return true }
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             let mods = NSApp.currentEvent?.modifierFlags.intersection([.shift, .option]) ?? []
@@ -622,8 +627,6 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
             return true
         case #selector(NSResponder.cancelOperation(_:)), #selector(NSTextView.complete(_:)):
             finishEdit(save: false)  // NSTextView would autocomplete
-            return true
-        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
             return true
         default:
             return false
@@ -651,7 +654,9 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         editing = nil
         if let saved = saved { list.updateRow(index, entry: saved) }
-        detail.endEdit(showing: saved ?? entry)
+        // The actions follow today's paste target (a raise during the edit
+        // may have changed it), so the primary and the footer's ↩ agree.
+        detail.endEdit(showing: saved ?? entry, pasteAppName: pasteAppName)
         list.setDimmed(except: index, false)
         updateFooter()
         window.makeFirstResponder(nil)
@@ -1025,22 +1030,17 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
 enum HistoryApp {
     static func main(_ args: [String]) -> Int32 {
-        func value(_ flag: String) -> String? {
-            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
-            return args[i + 1]
-        }
         // A check, not a window: before the single-instance test, so it never
-        // signals the open window, and it writes no pid file.
-        if let file = value("--snapshot") {
-            var now = Date()
-            if let stamp = value("--now") {
-                guard let d = HistoryStore.date(stamp) else {
-                    FileHandle.standardError.write(Data("usage: Xhisper history --snapshot FILE [--now YYYY-MM-DDTHH:MM:SS+ZZZZ]\n".utf8))
-                    return 2
-                }
-                now = d
-            }
-            return snapshot(to: file, now: now)
+        // signals the open window, and it writes no pid file. Only from
+        // XHISPER_HISTORY_FILE, never the user's real dictations.
+        switch HistoryLayout.snapshotRequest(args, env: ProcessInfo.processInfo.environment) {
+        case .usage?:
+            FileHandle.standardError.write(Data("usage: XHISPER_HISTORY_FILE=FILE Xhisper history --snapshot PNG [--now YYYY-MM-DDTHH:MM:SS+ZZZZ]\n".utf8))
+            return 2
+        case let .run(file, now)?:
+            return snapshot(to: file, now: now ?? Date())
+        case nil:
+            break
         }
         // A second launch raises the open window instead of opening another.
         if let pid = readPid(pidFile), pid != getpid(), isAlive(pid),
@@ -1070,8 +1070,8 @@ enum HistoryApp {
     }
 
     /// `history --snapshot FILE [--now STAMP]`: the card at the default size,
-    /// drawn once into a PNG at 2x, from `XHISPER_HISTORY_FILE` (or the real
-    /// history). The window is never ordered in; no keys, no paste target (the
+    /// drawn once into a PNG at 2x, from `XHISPER_HISTORY_FILE` (required).
+    /// The window is never ordered in; no keys, no paste target (the
     /// primary is Copy), no pid file, no signal, no log line. 1 when the file
     /// cannot be written.
     static func snapshot(to file: String, now: Date) -> Int32 {

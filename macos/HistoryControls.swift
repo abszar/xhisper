@@ -410,7 +410,10 @@ final class EditField: NSView {
         super.layout()
         let inner = scroll.contentSize
         if abs(textView.frame.width - inner.width) > 0.5 { textView.setFrameSize(NSSize(width: inner.width, height: textView.frame.height)) }
-        textView.minSize = NSSize(width: 0, height: inner.height)
+        if textView.minSize.height != inner.height {
+            textView.minSize = NSSize(width: 0, height: inner.height)
+            textView.sizeToFit()  // grow to it now: minSize alone waits for the next edit
+        }
     }
 
     /// Put the caret at the end of the text.

@@ -201,11 +201,13 @@ final class HistoryDetailView: NSView {
         crossfade(in: field, out: textScroll, duration: 0.18)
     }
 
-    /// Back to the text, showing `entry` (the saved text, or the old one).
-    func endEdit(showing entry: HistoryEntry) {
+    /// Back to the text, showing `entry` (the saved text, or the old one),
+    /// with the actions for today's paste target.
+    func endEdit(showing entry: HistoryEntry, pasteAppName: String?) {
         guard let field = editor else { return }
         editor = nil
         self.entry = entry
+        pasteName = pasteAppName
         setText(entry)
         setViewActions()
         crossfade(in: textScroll, out: field, duration: 0.15) { field.removeFromSuperview() }
