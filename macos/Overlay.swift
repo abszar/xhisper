@@ -12,7 +12,6 @@ private let surface = srgb(26, 26, 26, 0.93)
 private let edge = NSColor(white: 1, alpha: 0.08)
 private let inkPrimary = srgb(237, 232, 217)          // bars, chip label, learned word
 private let inkLabel = (r: 204.0, g: 199.0, b: 186.0)  // label, at 0.9 (Cancelled 0.62)
-private let coral = (r: 232.0, g: 115.0, b: 102.0)     // Failed bars
 private let success = srgb(150, 200, 140)
 private let chipFill = (rest: 0.12, hover: 0.22, pressed: 0.30)
 private let labelFont = NSFont.systemFont(ofSize: 12, weight: .medium)
@@ -137,14 +136,21 @@ final class Pill {
     var heightsStart = 0.0, heightsSeconds = 0.0
     var barAlpha: PillTween
     var coralMix: PillTween  // 0 = ink, 1 = coral
+    // Bar colours from the app's icon (pill-app-colors): barsFrom crossfades
+    // into barsTo on an app switch; paletteMix is 0 (ink) outside the states
+    // that show them.
+    var barsFrom = Array(repeating: IconPalette.ink, count: PillLayout.barCount)
+    var barsTo = Array(repeating: IconPalette.ink, count: PillLayout.barCount)
+    var barsTween = PillTween(1)
+    var paletteMix: PillTween
 
     var chip: PillTween
     var chipHover = false, chipPressed = false
     var lastFlagCheck = -Double.infinity
     var pointerInside = false
 
-    // The frontmost app: its icon in a pocket over the bars (pill-app-icon);
-    // pill-app-colors is read here, its bars come later.
+    // The frontmost app: its icon in a pocket over the bars (pill-app-icon),
+    // its colours on the bars (pill-app-colors).
     let iconOn: Bool
     let colorsOn: Bool
     let topInset: CGFloat  // pill top below the view's top: the shadow, plus the pocket's room
@@ -154,7 +160,8 @@ final class Pill {
     var swapStart = -Double.infinity
     var pocket = PillTween(0)  // the rise, in points
     var lastAppLook = -Double.infinity
-    var iconCache: [String: NSImage?] = [:]
+    /// Per bundle id: its icon and the bar colours sampled from it once (nil: ink).
+    var appCache: [String: (image: NSImage?, palette: [IconPalette.RGB]?)] = [:]
 
     /// sinking: the pocket goes down before the exit; the pill is leaving but
     /// still stands in its entry pose (phaseStart untouched).
@@ -192,6 +199,7 @@ final class Pill {
         chip = PillTween(chipFill.rest)
         iconOn = !learned && PillPocket.enabled(env["XHISPER_PILL_APP_ICON"])
         colorsOn = !learned && PillPocket.enabled(env["XHISPER_PILL_APP_COLORS"])
+        paletteMix = PillTween(colorsOn && PillLayout.usesPalette(state) ? 1 : 0)
         topInset = PillLayout.topInset(pocket: iconOn)
 
         let chipW = PillLayout.chipWidth(labelWidth: (chipText as NSString).size(withAttributes: [.font: chipFont]).width)
@@ -284,6 +292,7 @@ final class Pill {
         heightsSeconds = seconds.heights
         barAlpha = barAlpha.retarget(Double(PillLayout.barAlpha(next)), at: t, duration: seconds.alpha)
         coralMix = coralMix.retarget(next == "error" ? 1 : 0, at: t, duration: seconds.alpha)
+        paletteMix = paletteMix.retarget(colorsOn && PillLayout.usesPalette(next) ? 1 : 0, at: t, duration: seconds.alpha)
         state = next
         setLabel(PillLabel(text: stateLabels[next] ?? next, dots: wave.contains(next), alpha: PillLayout.labelAlpha(next)), at: t)
         if let delay = PillLayout.closeDelay(state: next, timeoutMs: timeoutMs) { scheduleClose(after: delay) }
@@ -360,14 +369,19 @@ final class Pill {
 
     /// Show `bundleID`'s icon: the first one rises with the entry, a later one
     /// swaps (old icon dips, new grows), an app without one sinks the pocket.
-    /// Not animated (the snapshot): the pocket stands up at once.
+    /// The bars take its colours (ink when it has none). Not animated (the
+    /// snapshot): the pocket stands up and the colours change at once.
     func setApp(_ bundleID: String, at t: Double, animated: Bool) {
+        guard bundleID != Pill.ownBundleID else { return }  // never Xhisper's own icon
         appID = bundleID
-        guard iconOn else { return }
-        let next = appIcon(bundleID)
+        let look = appLook(bundleID)
         let still = reduceMotion || !animated
+        if colorsOn {
+            setBars(look.palette ?? Array(repeating: IconPalette.ink, count: PillLayout.barCount), at: t, still: still)
+        }
+        guard iconOn else { return }
         let height = Double(PillLayout.pocketHeight)
-        guard let image = next else {
+        guard let image = look.image else {
             // Sink with the old icon still in it.
             if icon != nil && pocket.to > 0 {
                 pocket = still ? PillTween(0) : pocket.retarget(0, at: t, duration: PillMotion.pocketSinkSeconds, curve: .in)
@@ -388,11 +402,27 @@ final class Pill {
         }
     }
 
-    private func appIcon(_ bundleID: String) -> NSImage? {
-        if let cached = iconCache[bundleID] { return cached }
+    /// Crossfade from the colours on screen now to `target`, starting when the
+    /// swapping icon turns over.
+    private func setBars(_ target: [IconPalette.RGB], at t: Double, still: Bool) {
+        if still {
+            barsFrom = target
+            barsTo = target
+            barsTween = PillTween(1)
+            return
+        }
+        let p = barsTween.value(at: t)
+        barsFrom = (0..<PillLayout.barCount).map { IconPalette.mix(barsFrom[$0], barsTo[$0], p) }
+        barsTo = target
+        barsTween = PillTween(from: 0, to: 1, start: t + PillMotion.iconSwapSeconds, duration: PillMotion.colorSeconds)
+    }
+
+    private func appLook(_ bundleID: String) -> (image: NSImage?, palette: [IconPalette.RGB]?) {
+        if let cached = appCache[bundleID] { return cached }
         let image = AppIcon.image(bundleID: bundleID)
-        iconCache[bundleID] = image
-        return image
+        let palette = colorsOn ? image.flatMap(iconPixels).flatMap { IconPalette.sample(rgba: $0) } : nil
+        appCache[bundleID] = (image, palette)
+        return (image, palette)
     }
 
     // MARK: Pointer
@@ -631,17 +661,17 @@ final class Pill {
     }
 
     private func drawBars(_ cg: CGContext, _ t: Double, cy: CGFloat) {
-        let mix = CGFloat(coralMix.value(at: t))
-        func blend(_ a: Double, _ b: Double) -> CGFloat { (CGFloat(a) + (CGFloat(b) - CGFloat(a)) * mix) / 255 }
-        cg.setFillColor(CGColor(srgbRed: blend(237, coral.r), green: blend(232, coral.g), blue: blend(217, coral.b),
-                                alpha: CGFloat(barAlpha.value(at: t))))
+        let alpha = CGFloat(barAlpha.value(at: t))
+        let progress = barsTween.value(at: t), palette = paletteMix.value(at: t), coral = coralMix.value(at: t)
         for i in 0..<PillLayout.barCount {
+            let c = IconPalette.barColor(from: barsFrom[i], to: barsTo[i], progress: progress, paletteMix: palette, coralMix: coral)
+            cg.setFillColor(CGColor(srgbRed: CGFloat(c.r / 255), green: CGFloat(c.g / 255), blue: CGFloat(c.b / 255), alpha: alpha))
             let bh = barHeight(i, t)
             let rect = CGRect(x: PillLayout.barX(i), y: cy - bh / 2, width: PillLayout.barWidth, height: bh)
             let r = min(PillLayout.barRadius, bh / 2)
             cg.addPath(CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil))
+            cg.fillPath()
         }
-        cg.fillPath()
     }
 
     /// The label, crossfading with a 4 pt lift when it changes (none under
