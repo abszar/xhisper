@@ -17,22 +17,38 @@ enum AppIconCache {
     }
 }
 
+/// A label or row that can slide in (an arrival): its height runs from 0 to
+/// its resting height, clipped, while its content fades in.
+private protocol Arriving: NSView {
+    func reveal(_ e: CGFloat)
+    var contentAlpha: CGFloat { get set }
+}
+
 /// A day label (11, ink.secondary, padding 12 8 4; 4 on top for the first).
-private final class DayLabelView: NSView {
+private final class DayLabelView: NSView, Arriving {
     let text: String
+    private let label: NSTextField
+    private var top: NSLayoutConstraint!
+    private var height: NSLayoutConstraint!
+    private(set) var isFirst: Bool
 
     init(_ text: String, first: Bool) {
         self.text = text
+        isFirst = first
+        label = HistoryStyle.label(text, HistoryStyle.font(11), HistoryStyle.inkSecondary)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let label = HistoryStyle.label(text, HistoryStyle.font(11), HistoryStyle.inkSecondary)
+        wantsLayer = true
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         addSubview(label)
+        // A fixed height (top + label + 4) rather than a bottom constraint, so
+        // an arrival can run it from 0.
+        top = label.topAnchor.constraint(equalTo: topAnchor, constant: first ? 4 : 12)
+        height = heightAnchor.constraint(equalToConstant: restingHeight)
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: topAnchor, constant: first ? 4 : 12),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            top, height,
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
         ])
@@ -42,6 +58,32 @@ private final class DayLabelView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    private var restingHeight: CGFloat { top.constant + label.fittingSize.height + 4 }
+
+    /// 4 on top when it is the list's first line, else 12.
+    func setFirst(_ first: Bool) {
+        isFirst = first
+        setTopPadding(first ? 4 : 12)
+    }
+
+    /// The top padding, for a label that stops (or starts) being the first
+    /// while new rows slide in above it.
+    func setTopPadding(_ pad: CGFloat) {
+        top.constant = pad
+        height.constant = restingHeight
+    }
+
+    func reveal(_ e: CGFloat) {
+        top.constant = isFirst ? 4 : 12
+        height.constant = (restingHeight * e).rounded()
+        layer?.masksToBounds = e < 1
+    }
+
+    var contentAlpha: CGFloat {
+        get { label.alphaValue }
+        set { label.alphaValue = newValue }
+    }
+
     // A click between the rows does nothing (and does not drag the window).
     override var mouseDownCanMoveWindow: Bool { false }
 }
@@ -50,7 +92,8 @@ private final class DayLabelView: NSView {
 /// the app is unknown), the first line (12, one line, ellipsis; right to left
 /// text right-aligned), the short time (11, ink.secondary), 9 between.
 final class HistoryListRow: NSView {
-    let index: Int
+    /// Its entry's index: an arrival on top shifts it.
+    var index: Int
     private(set) var entry: HistoryEntry
     var onClick: (() -> Void)?
     private let icon = PlainImageView()
@@ -60,6 +103,8 @@ final class HistoryListRow: NSView {
     private(set) var selected = false
     /// Beside an edit: 40 %, no hover, no clicks.
     private(set) var dimmed = false
+    private var height: NSLayoutConstraint!
+    private var flashMotion: Tween?
 
     init(entry: HistoryEntry, index: Int, now: Date) {
         self.entry = entry
@@ -85,8 +130,9 @@ final class HistoryListRow: NSView {
         time.setContentHuggingPriority(.required, for: .horizontal)
         for v in [icon, text, time] as [NSView] { addSubview(v) }
         let pad = PaneLayout.listPadding, gap = PaneLayout.rowGap, side = PaneLayout.rowIcon
+        height = heightAnchor.constraint(equalToConstant: PaneLayout.rowHeight)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: PaneLayout.rowHeight),
+            height,
             icon.leftAnchor.constraint(equalTo: leftAnchor, constant: pad),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: side),
@@ -147,6 +193,28 @@ final class HistoryListRow: NSView {
         text.textColor = selected ? HistoryStyle.inkPrimary : HistoryStyle.inkLabel
     }
 
+    /// The arrival flash: an arrivalHighlight fill under the content, fading
+    /// out over 900 ms (curve out).
+    func flash() {
+        let fill = NSView()
+        fill.wantsLayer = true
+        fill.layer?.backgroundColor = HistoryStyle.arrivalHighlight.cgColor
+        fill.layer?.cornerRadius = PaneLayout.rowRadius
+        fill.layer?.cornerCurve = .continuous
+        fill.frame = bounds
+        fill.autoresizingMask = [.width, .height]
+        addSubview(fill, positioned: .below, relativeTo: nil)
+        flashMotion?.stop()
+        flashMotion = Tween(duration: 0.9, curve: .out, step: { e in fill.alphaValue = 1 - e },
+                            done: { [weak self] in fill.removeFromSuperview(); self?.flashMotion = nil })
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        // A dropped row stops its flash: its steps must not outlive the row.
+        if superview == nil { flashMotion?.stop(); flashMotion = nil }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !dimmed, !isHidden, frame.contains(point) else { return nil }
         return self  // the whole row is the target, labels included
@@ -165,11 +233,26 @@ final class HistoryListRow: NSView {
     }
 }
 
+extension HistoryListRow: Arriving {
+    func reveal(_ e: CGFloat) {
+        height.constant = (PaneLayout.rowHeight * e).rounded()
+        layer?.masksToBounds = e < 1
+    }
+
+    var contentAlpha: CGFloat {
+        get { text.alphaValue }
+        set { for v in [icon, text, time] as [NSView] { v.alphaValue = newValue } }
+    }
+}
+
 /// The scrolling list: 274 wide (the controller sizes it), 8 padding, day
-/// labels and rows built from `HistoryLayout.listItems`.
+/// labels and rows built from `HistoryLayout.listItems`; `items` and the
+/// stack's views always match one to one.
 final class HistoryListView: NSView {
     /// A row was clicked: its entry index.
     var onSelect: ((Int) -> Void)?
+    /// The list scrolled: whether it is now off the top.
+    var onScroll: ((Bool) -> Void)?
     private let scroll = NSScrollView()
     private let stack = NSStackView()
     private var entries: [HistoryEntry] = []
@@ -180,8 +263,17 @@ final class HistoryListView: NSView {
     private var dimmedExcept: Int?
     /// The clock of the last show / refresh (the snapshot's is fixed).
     private var now = Date()
+    /// An arrival sliding in: its height motion, its content fade, and what
+    /// they drive (finished at once when another change comes).
+    private var heightMotion: Tween?
+    private var fadeMotion: Tween?
+    private var arriving: [Arriving] = []
+    private var regrowing: DayLabelView?
+    private var scrollMotion: Tween?
 
     var isScrolled: Bool { scroll.contentView.bounds.minY > 0.5 }
+    /// An arrival is still sliding in: the next change waits for it.
+    var inTransition: Bool { heightMotion != nil || fadeMotion != nil }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -206,6 +298,12 @@ final class HistoryListView: NSView {
         scroll.contentInsets = NSEdgeInsetsZero
         scroll.documentView = document
         scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView,
+                                               queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.onScroll?(self.isScrolled)
+        }
         addSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
@@ -229,6 +327,7 @@ final class HistoryListView: NSView {
     /// Rebuild every label and row. The scroll position is kept (clamped):
     /// `select(_:reveal:)` moves it when asked.
     func show(_ entries: [HistoryEntry], selected: Int, now: Date) {
+        finishTransition()
         let y = scroll.contentView.bounds.minY
         self.entries = entries
         self.selected = selected
@@ -237,22 +336,83 @@ final class HistoryListView: NSView {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         rows = []
         for (n, item) in items.enumerated() {
-            let view: NSView
-            switch item {
-            case let .day(text):
-                view = DayLabelView(text, first: n == 0)
-            case let .entry(i):
-                let row = HistoryListRow(entry: entries[i], index: i, now: now)
-                row.onClick = { [unowned self] in self.onSelect?(i) }
-                row.setSelected(i == selected)
-                if let keep = dimmedExcept, keep != i { row.setDimmed(true, duration: 0) }
-                rows.append(row)
-                view = row
-            }
+            let view = makeView(item, first: n == 0)
+            if let row = view as? HistoryListRow { rows.append(row) }
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -2 * PaneLayout.listPadding).isActive = true
         }
         scrollTo(y: y)
+    }
+
+    /// `count` new dictations on top of `file` (newest first), the old rows
+    /// past `keep` dropped (the file was trimmed). Only the new labels and
+    /// rows are built. `animated`: each slides in (height 0 -> 34 in 220 ms,
+    /// out; content fade 180 ms after 60; a flash fading over 900 ms), a
+    /// `Today` label with them when the list had none. Scrolled down, the
+    /// rows in view stay where they are.
+    func insert(_ file: [HistoryEntry], count: Int, keep: Int, selected: Int, animated: Bool, now: Date) {
+        finishTransition()
+        let next = HistoryLayout.listItems(file, now: now)
+        let positions = HistoryLayout.keptPositions(items, keep: keep)
+        let kept = positions.map { n -> HistoryLayout.ListItem in
+            if case let .entry(i) = items[n] { return .entry(i + count) } else { return items[n] }
+        }
+        guard items.count == stack.arrangedSubviews.count,
+              let splice = HistoryLayout.arrivalSplice(kept: kept, next: next, count: count) else {
+            show(file, selected: selected, now: now)  // the day changed meanwhile: regroup
+            return
+        }
+        let anchor = isScrolled ? firstVisible() : nil
+        let stays = Set(positions)
+        for (n, view) in stack.arrangedSubviews.enumerated() where !stays.contains(n) { view.removeFromSuperview() }
+        rows = rows.filter { $0.index < keep }
+        rows.forEach { $0.index += count }
+        if let d = dimmedExcept { dimmedExcept = d < keep ? d + count : nil }
+        entries = file
+        items = next
+        self.selected = selected
+        self.now = now
+
+        var added: [NSView] = []
+        for (k, item) in splice.insert.enumerated() {
+            let view = makeView(item, first: false)
+            stack.insertArrangedSubview(view, at: splice.at + k)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -2 * PaneLayout.listPadding).isActive = true
+            added.append(view)
+        }
+        let newRows = added.compactMap { $0 as? HistoryListRow }
+        rows = newRows + rows
+        rows.forEach { $0.setSelected($0.index == selected) }
+        // Only the list's first line has 4 on top: a label that was first and
+        // now sits under the new rows grows its padding with them.
+        let first = stack.arrangedSubviews.first
+        var regrow: (label: DayLabelView, from: CGFloat)?
+        for case let label as DayLabelView in stack.arrangedSubviews where label.isFirst != (label === first) {
+            if label.isFirst, !added.contains(label) { regrow = (label, 4) }
+            label.setFirst(label === first)
+        }
+        rows.forEach { $0.refreshTime(now: now) }
+
+        if let (view, y) = anchor { keepInPlace(view, was: y) }
+        guard animated else { return }
+        newRows.forEach { $0.flash() }
+        guard !HistoryStyle.reduceMotion else { return }
+        let views = added.compactMap { $0 as? Arriving }
+        arriving = views
+        regrowing = regrow?.label
+        views.forEach { $0.reveal(0); $0.contentAlpha = 0 }
+        regrow?.label.setTopPadding(4)
+        heightMotion = Tween(duration: 0.22, curve: .out, step: { e in
+            views.forEach { $0.reveal(e) }
+            regrow?.label.setTopPadding(4 + 8 * e)
+        }, done: { [weak self] in
+            views.forEach { $0.reveal(1) }
+            regrow?.label.setFirst(false)
+            self?.heightMotion = nil
+        })
+        fadeMotion = Tween(duration: 0.18, delay: 0.06, curve: .out, step: { e in
+            views.forEach { $0.contentAlpha = e }
+        }, done: { [weak self] in self?.fadeMotion = nil })
     }
 
     func select(_ index: Int, reveal: Bool) {
@@ -284,12 +444,79 @@ final class HistoryListView: NSView {
         }
     }
 
+    /// The "N new" chip's click: back to the newest, 200 ms std (at once with
+    /// Reduce Motion).
+    func scrollToTop() {
+        let clip = scroll.contentView
+        let from = clip.bounds.minY
+        scrollMotion?.stop()
+        scrollMotion = nil
+        guard from > 0 else { return }
+        guard !HistoryStyle.reduceMotion else { scrollTo(y: 0); return }
+        scrollMotion = Tween(duration: 0.2, curve: .std, step: { [weak self] e in
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: (from * (1 - e)).rounded()))
+            self?.scroll.reflectScrolledClipView(clip)
+        }, done: { [weak self] in self?.scrollMotion = nil })
+    }
+
+    // MARK: Private
+
+    private func makeView(_ item: HistoryLayout.ListItem, first: Bool) -> NSView {
+        switch item {
+        case let .day(text):
+            return DayLabelView(text, first: first)
+        case let .entry(i):
+            let row = HistoryListRow(entry: entries[i], index: i, now: now)
+            // Its index is looked up at the click: an arrival shifts it.
+            row.onClick = { [unowned self, unowned row] in self.onSelect?(row.index) }
+            row.setSelected(i == selected)
+            if let keep = dimmedExcept, keep != i { row.setDimmed(true, duration: 0) }
+            return row
+        }
+    }
+
+    /// End a running arrival at its final state (another change is coming).
+    private func finishTransition() {
+        heightMotion?.stop()
+        fadeMotion?.stop()
+        heightMotion = nil
+        fadeMotion = nil
+        arriving.forEach { $0.reveal(1); $0.contentAlpha = 1 }
+        arriving = []
+        regrowing?.setFirst(regrowing === stack.arrangedSubviews.first)
+        regrowing = nil
+    }
+
     private func row(_ index: Int) -> HistoryListRow? { rows.first { $0.index == index } }
+
+    /// The first label or row at least partly in view, and its top in the list.
+    private func firstVisible() -> (NSView, CGFloat)? {
+        guard let document = scroll.documentView else { return nil }
+        layoutSubtreeIfNeeded()
+        let top = scroll.contentView.bounds.minY
+        for view in stack.arrangedSubviews {
+            let r = document.convert(view.bounds, from: view)
+            if r.maxY > top { return (view, r.minY) }
+        }
+        return nil
+    }
+
+    /// After rows landed above: scroll by as much as `view` moved down, so
+    /// what was in view stays put.
+    private func keepInPlace(_ view: NSView, was y: CGFloat) {
+        guard let document = scroll.documentView else { return }
+        layoutSubtreeIfNeeded()
+        let top = scroll.contentView.bounds.minY
+        guard view.superview != nil else { scrollTo(y: top); return }
+        scrollTo(y: top + document.convert(view.bounds, from: view).minY - y)
+    }
 
     /// Bring the row into view, with its day label when it opens a group;
     /// the newest scrolls the list to the top.
     private func reveal(_ index: Int) {
         guard let row = row(index), let document = scroll.documentView else { return }
+        scrollMotion?.stop()
+        scrollMotion = nil
         layoutSubtreeIfNeeded()
         if index == 0 { scrollTo(y: 0); return }
         var rect = document.convert(row.bounds, from: row)

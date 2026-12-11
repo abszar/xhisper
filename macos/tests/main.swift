@@ -310,6 +310,9 @@ check(HistoryLayout.targetAfterArrival(4, inserted: 1, keep: 4) == 0, "moved tar
 check(HistoryLayout.targetAfterArrival(0, inserted: 1, keep: 5, pinned: true) == 1, "edit just closed on the newest: the target stays on it")
 check(HistoryLayout.targetAfterArrival(4, inserted: 1, keep: 4, pinned: true) == 0, "pinned but trimmed away: the newest")
 check(HistoryLayout.newChipLabel(1) == "1 new" && HistoryLayout.newChipLabel(3) == "3 new", "new chip label")
+check(HistoryLayout.arrivalMotion(tabVisible: true, scrolled: false) == (true, false), "arrival at the top: animated")
+check(HistoryLayout.arrivalMotion(tabVisible: true, scrolled: true) == (false, true), "arrival while scrolled: chip, no motion")
+check(HistoryLayout.arrivalMotion(tabVisible: false, scrolled: true) == (false, false), "arrival behind the other tab: silent")
 // Two panes: list items, selection after a rebuild, footer (spec "History tab").
 func e(_ t: String, _ x: String) -> HistoryEntry { HistoryEntry(time: t, text: x) }
 let listed = [e("2026-10-12T17:59:00+0000", "a"), e("2026-10-12T09:00:00+0000", "b"), e("garbage", "c"),
@@ -318,6 +321,23 @@ check(HistoryLayout.listItems(listed, now: noon, calendar: utc) == [.day("Today"
 check(HistoryLayout.listItems([], now: noon, calendar: utc).isEmpty, "list: empty")
 check(HistoryLayout.listItems([e("garbage", "x"), listed[0]], now: noon, calendar: utc) == [.entry(0), .day("Today"), .entry(1)], "list: an unreadable first stamp has no group to join")
 check(HistoryLayout.listItems([e("2026-11-01T09:00:00+0000", "f"), listed[0]], now: noon, calendar: utc) == [.day("Today"), .entry(0), .entry(1)], "list: a future stamp groups with today")
+// An arrival inserts only the new rows: what stays, and where the new labels and rows go.
+let shownItems: [HistoryLayout.ListItem] = [.day("Today"), .entry(0), .entry(1), .day("Yesterday"), .entry(2)]
+check(HistoryLayout.keptPositions(shownItems, keep: 3) == [0, 1, 2, 3, 4], "arrival keeps every shown row")
+check(HistoryLayout.keptPositions(shownItems, keep: 2) == [0, 1, 2], "trimmed: the last row and its emptied label go")
+check(HistoryLayout.keptPositions(shownItems, keep: 1) == [0, 1], "trimmed: only the first row stays")
+check(HistoryLayout.keptPositions([.entry(0), .day("Today"), .entry(1)], keep: 1) == [0], "a row without a label stays alone")
+check(HistoryLayout.arrivalSplice(kept: [.day("Today"), .entry(1), .entry(2), .day("Yesterday"), .entry(3)],
+                                  next: [.day("Today"), .entry(0), .entry(1), .entry(2), .day("Yesterday"), .entry(3)], count: 1)
+      == HistoryLayout.Splice(insert: [.entry(0)], at: 1), "arrival joins today's group: row under the shown label")
+check(HistoryLayout.arrivalSplice(kept: [.day("Yesterday"), .entry(2)],
+                                  next: [.day("Today"), .entry(0), .entry(1), .day("Yesterday"), .entry(2)], count: 2)
+      == HistoryLayout.Splice(insert: [.day("Today"), .entry(0), .entry(1)], at: 0), "arrival with no Today yet: label comes with the rows")
+check(HistoryLayout.arrivalSplice(kept: [.day("Today"), .entry(0)], next: [.day("Today"), .entry(0)], count: 0)
+      == HistoryLayout.Splice(insert: [], at: 0), "trim only: nothing to insert")
+check(HistoryLayout.arrivalSplice(kept: [.day("Today"), .entry(1)], next: [.day("Today"), .entry(0), .day("Yesterday"), .entry(1)], count: 1) == nil,
+      "day changed meanwhile: rebuild")
+check(HistoryLayout.arrivalSplice(kept: [.entry(1)], next: [.day("Today"), .entry(0)], count: 1) == nil, "rows do not line up: rebuild")
 check(HistoryLayout.selectionAfterRebuild(selected: listed[3], wasIndex: 3, file: [e("new", "n")] + listed) == 4, "selection follows its entry")
 check(HistoryLayout.selectionAfterRebuild(selected: listed[0], wasIndex: 0, file: [e("new", "n")] + listed) == 0, "selection on the newest goes to the new newest")
 check(HistoryLayout.selectionAfterRebuild(selected: listed[4], wasIndex: 4, file: Array(listed.prefix(2))) == 0, "trimmed entry: newest")

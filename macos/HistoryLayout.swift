@@ -165,6 +165,14 @@ enum HistoryLayout {
     /// The "N new" chip's label.
     static func newChipLabel(_ count: Int) -> String { "\(count) new" }
 
+    /// How an arrival shows (spec, "How today's behaviours map"): at the top
+    /// of a visible list the rows slide in; scrolled down they land without
+    /// motion and the "N new" chip counts them; behind the other tab, neither.
+    static func arrivalMotion(tabVisible: Bool, scrolled: Bool) -> (animated: Bool, chip: Bool) {
+        guard tabVisible else { return (false, false) }
+        return (!scrolled, scrolled)
+    }
+
     // MARK: Two panes (spec 2026-12-11, "History tab")
 
     /// One line of the left list: a day label or an entry (its index in the entries).
@@ -185,6 +193,45 @@ enum HistoryLayout {
             items.append(.entry(i))
         }
         return items
+    }
+
+    /// The positions in `items` still shown after an arrival that keeps the
+    /// first `keep` entries: entries past it go, and so does a day label left
+    /// with no entry under it.
+    static func keptPositions(_ items: [ListItem], keep: Int) -> [Int] {
+        var out: [Int] = []
+        var label: Int?
+        for (n, item) in items.enumerated() {
+            switch item {
+            case .day: label = n
+            case let .entry(i):
+                guard i < keep else { continue }
+                if let l = label { out.append(l); label = nil }
+                out.append(n)
+            }
+        }
+        return out
+    }
+
+    /// The labels and rows an arrival adds on top of the list, and where.
+    struct Splice: Equatable { let insert: [ListItem]; let at: Int }
+
+    /// Inserting `insert` at position `at` of `kept` (the items still shown,
+    /// their entries already shifted by `count`) gives `next`. `at` is 1 when
+    /// the new rows join the group of the first label already shown. nil when
+    /// they do not line up (the day changed meanwhile): rebuild instead.
+    static func arrivalSplice(kept: [ListItem], next: [ListItem], count: Int) -> Splice? {
+        var p = 0
+        if count > 0 {
+            guard let last = next.firstIndex(of: .entry(count - 1)) else { return nil }
+            p = last + 1
+        }
+        let rest = Array(next[p...])
+        if rest == kept { return Splice(insert: Array(next[..<p]), at: 0) }
+        if case .day = kept.first, p > 0, next.first == kept.first, rest == Array(kept.dropFirst()) {
+            return Splice(insert: Array(next[1..<p]), at: 1)
+        }
+        return nil
     }
 
     /// The selected index after the list is rebuilt from `file` (newest first).

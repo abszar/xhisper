@@ -33,8 +33,20 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     var clock: () -> Date = Date.init
     /// The entry being edited, its field and its position.
     var editing: (entry: HistoryEntry, field: EditField, index: Int)?
-    /// The file changed while an editor was open: applied when it closes.
+    /// The file changed while an editor was open (or an arrival was still
+    /// sliding in): applied when it closes (settles).
     var stale = false
+    /// A retry is queued for an arrival that waited on the list's motion, and
+    /// whether it came from a closed edit (B2: the selection stays on it).
+    var retryPending = false
+    var retryPinned = false
+    /// The "N new" chip (A7): dictations that landed while the list was
+    /// scrolled down. Centred on the list pane, 8 under the header.
+    let newChip = NewChip()
+    var newChipTop: NSLayoutConstraint!
+    var newCount = 0
+    var newChipShown = false
+    var chipMotion: Tween?
     var fileStamp = ""
     /// The selected entry, which ↩ acts on (A9 §8): the newest on every open
     /// and raise, moved by ↑/↓ and clicks.
@@ -195,6 +207,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         divider.layer?.backgroundColor = HistoryStyle.separator.cgColor
         divider.translatesAutoresizingMaskIntoConstraints = false
         list.onSelect = { [unowned self] in self.select($0) }
+        list.onScroll = { [unowned self] scrolled in if !scrolled { self.hideNewChip() } }  // the new rows are in view
         detail.onPaste = { [unowned self] in self.pasteEntry(self.targetIndex) }
         detail.onCopy = { [unowned self] in self.copyEntry(self.targetIndex) }
         detail.onEdit = { [unowned self] in self.editEntry(self.targetIndex) }
@@ -204,8 +217,13 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         emptyView = makeEmptyView()
         header.close.action = { [unowned self] in self.closeAnimated() }
 
-        for v in [list, divider, detail, emptyView!, header, footer] { card.addSubview(v) }
+        newChip.isHidden = true
+        newChip.action = { [unowned self] in self.hideNewChip(); self.list.scrollToTop() }
+        for v in [list, divider, detail, emptyView!, header, footer, newChip] { card.addSubview(v) }
+        newChipTop = newChip.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8)
         NSLayoutConstraint.activate([
+            newChip.centerXAnchor.constraint(equalTo: list.centerXAnchor),
+            newChipTop,
             card.topAnchor.constraint(equalTo: root.topAnchor),
             card.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             card.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -332,17 +350,24 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// list, detail, footer.
     func show(_ file: [HistoryEntry]) {
         entries = file
-        historySize = Config.historySize(in: Config.load())
+        readHistorySize()
         let empty = entries.isEmpty
         emptyView.isHidden = !empty
-        emptyBody.attributedStringValue = HistoryStyle.text(
-            HistoryLayout.emptyBody(size: historySize),
-            font: HistoryStyle.font(12), color: HistoryStyle.inkSecondary, lineHeight: 17, alignment: .center)
         for v in [list, divider, detail] as [NSView] { v.isHidden = empty }
+        if empty { hideNewChip() }
         let now = clock()
         list.show(entries, selected: targetIndex, now: now)
         showDetail()
         updateFooter()
+    }
+
+    /// history-size from xhisperrc (footer, empty state): re-read on every
+    /// change, so an edited config shows without reopening.
+    func readHistorySize() {
+        historySize = Config.historySize(in: Config.load())
+        emptyBody.attributedStringValue = HistoryStyle.text(
+            HistoryLayout.emptyBody(size: historySize),
+            font: HistoryStyle.font(12), color: HistoryStyle.inkSecondary, lineHeight: 17, alignment: .center)
     }
 
     /// The right pane follows the selection.
@@ -351,23 +376,84 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         detail.show(entry, pasteAppName: pasteTarget.map { $0.localizedName ?? "the app" }, now: clock())
     }
 
-    // MARK: Live arrival (A7; the motion and the "N new" chip come later)
+    // MARK: Live arrival (A7)
 
-    /// The history file changed: new dictations on top keep a moved selection
-    /// on its entry (`targetAfterArrival`), anything else rebuilds in place.
-    /// Waits while an editor is open; `pinned` once it has closed on the selection.
+    /// The history file changed: new dictations on top are inserted (only
+    /// their rows are built), keeping a moved selection on its entry
+    /// (`targetAfterArrival`); anything else rebuilds in place. Waits while an
+    /// editor is open, and while an arrival is still sliding in; `pinned`
+    /// once an edit has closed on the selection (B2).
     func refreshFromFile(pinned: Bool = false) {
         guard editing == nil else { stale = true; return }
+        if list.inTransition {
+            stale = true
+            retryPinned = retryPinned || pinned
+            if !retryPending {
+                retryPending = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self = self else { return }
+                    self.retryPending = false
+                    let pinned = self.retryPinned
+                    self.retryPinned = false
+                    if self.stale { self.refreshFromFile(pinned: pinned) }
+                }
+            }
+            return
+        }
         stale = false
         let file = HistoryStore.load(path)
         switch HistoryLayout.arrival(shown: entries, file: file) {
         case .same: return
         case .rebuild: rebuild(file, keepPlace: true, pinned: pinned)
-        case let .insert(count, keep):
-            cancelCopyClose()
-            targetIndex = HistoryLayout.targetAfterArrival(targetIndex, inserted: count, keep: keep, pinned: pinned)
-            show(file)
+        case let .insert(count, keep): insertArrivals(file, count: count, keep: keep, pinned: pinned)
         }
+    }
+
+    /// `count` new dictations on top, old rows past `keep` dropped. At the top
+    /// of the list they slide in; scrolled down, the rows in view stay put and
+    /// the "N new" chip counts them. The right pane follows the selection.
+    func insertArrivals(_ file: [HistoryEntry], count: Int, keep: Int, pinned: Bool) {
+        cancelCopyClose()
+        targetIndex = HistoryLayout.targetAfterArrival(targetIndex, inserted: count, keep: keep, pinned: pinned)
+        // The History tab is the only one so far: Task 12 passes the real tab.
+        let motion = HistoryLayout.arrivalMotion(tabVisible: true, scrolled: list.isScrolled)
+        entries = file
+        readHistorySize()
+        list.insert(file, count: count, keep: keep, selected: targetIndex, animated: motion.animated, now: clock())
+        if motion.chip, count > 0 {
+            newCount += count
+            showNewChip()
+        }
+        showDetail()
+        updateFooter()
+    }
+
+    /// "N new" in: 160 ms out, opacity and y −4 -> 0 (no move with Reduce Motion).
+    func showNewChip() {
+        newChip.setCount(newCount)
+        guard !newChipShown else { return }
+        newChipShown = true
+        newChip.isHidden = false
+        let rise: CGFloat = HistoryStyle.reduceMotion ? 0 : 4
+        chipMotion?.stop()
+        chipMotion = Tween(duration: 0.16, curve: .out, step: { [unowned self] e in
+            self.newChip.alphaValue = e
+            self.newChipTop.constant = 8 - rise * (1 - e)
+        })
+    }
+
+    /// The chip goes when the list is back at the top (scrolled or clicked).
+    func hideNewChip() {
+        newCount = 0
+        guard newChipShown else { return }
+        newChipShown = false
+        let alpha = newChip.alphaValue
+        chipMotion?.stop()
+        chipMotion = Tween(duration: 0.16, curve: .in, step: { [unowned self] e in
+            self.newChip.alphaValue = alpha * (1 - e)
+        }, done: { [unowned self] in
+            if !self.newChipShown { self.newChip.isHidden = true; self.newChipTop.constant = 8 }
+        })
     }
 
     // MARK: Keyboard (A9 §8)
@@ -425,6 +511,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Select entry `index` (↑/↓ or a click in the list).
     func select(_ index: Int) {
         guard !closing, editing == nil, entries.indices.contains(index) else { return }
+        retryPinned = false  // a held arrival no longer pins the old selection
         targetIndex = index
         list.select(index, reveal: true)
         showDetail()
