@@ -1,6 +1,6 @@
 import AppKit
 
-// History window controls: buttons, chips, toasts, scroller, highlight, edit field.
+// History window controls: buttons, chips, toasts, scroller, edit field.
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
@@ -162,56 +162,43 @@ final class CloseButton: PressableView {
     }
 }
 
-/// A row action (A9 §5, §6): the 28 pt icon button (Edit, Copy), the primary
-/// capsule (Paste, or Copy without a paste target; Save) and the ghost capsule
-/// (Cancel). Copy turns into the Copied capsule for a moment (`showCopied`).
+/// An action capsule of the right pane (A9 §5, §6): the primary (Paste, or
+/// Copy without a paste target; Save) and the ghost (Copy, Edit, Cancel).
+/// Copy turns into "✓ Copied" for a moment (`showCopied`): the green capsule
+/// for the ghost, the label on the primary's own fill.
 final class RowButton: PressableView {
     enum Style {
-        case icon(String)
         case primary(String)
         case ghost(String)
     }
 
     let style: Style
-    private let fill = NSView()  // the circle / capsule; clips the crossfading content
+    private let fill = NSView()  // the capsule; clips the crossfading content
     private let rest = NSStackView()
     private let copied = NSStackView()
-    private var glyph: NSImageView?
     private var returnGlyph: NSImageView?
     private var width: NSLayoutConstraint!
     private var tween: Tween?
     private var saved: (tip: String?, label: String?) = (nil, nil)
 
-    init(_ style: Style, label: String, tooltip: String?) {
+    init(_ style: Style, label: String, tooltip: String?, height: CGFloat = 28) {
         self.style = style
-        super.init(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
+        super.init(frame: NSRect(x: 0, y: 0, width: height, height: height))
         fill.wantsLayer = true
-        fill.layer?.cornerRadius = 14
+        fill.layer?.cornerRadius = height / 2
         fill.layer?.masksToBounds = true
         addSubview(fill)
         rest.orientation = .horizontal
         rest.alignment = .centerY
         rest.spacing = 6  // the ↩ glyph sits 6 after the label
         switch style {
-        case .icon(let name):
-            let g = PlainImageView()
-            g.image = HistoryStyle.symbol(name, 13, .medium)
-            g.imageScaling = .scaleNone
-            rest.addArrangedSubview(g)
-            glyph = g
         case .primary(let title):
             rest.addArrangedSubview(HistoryStyle.label(title, HistoryStyle.font(12, .semibold), HistoryStyle.primaryInk))
         case .ghost(let title):
             rest.addArrangedSubview(HistoryStyle.label(title, HistoryStyle.font(12, .medium), HistoryStyle.inkPrimary))
         }
         fill.addSubview(rest)
-        // Copied: green capsule for the icon button; on the primary, the label
-        // becomes "✓ Copied" and the fill stays.
-        let ink: NSColor
-        switch style {
-        case .icon: ink = HistoryStyle.success
-        default: ink = HistoryStyle.primaryInk
-        }
+        let ink = isGhost ? HistoryStyle.success : HistoryStyle.primaryInk
         let check = PlainImageView()
         check.image = HistoryStyle.symbol("checkmark", 11, .bold)
         check.contentTintColor = ink
@@ -228,17 +215,19 @@ final class RowButton: PressableView {
         toolTip = tooltip
         setAccessibilityLabel(label)
         width = widthAnchor.constraint(equalToConstant: restWidth)
-        NSLayoutConstraint.activate([width, heightAnchor.constraint(equalToConstant: 28)])
+        NSLayoutConstraint.activate([width, heightAnchor.constraint(equalToConstant: height)])
         stateChanged(animated: false)
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private var isIcon: Bool { if case .icon = style { return true } else { return false } }
+    private var isGhost: Bool { if case .ghost = style { return true } else { return false } }
 
-    /// 28 for the circle; padding 0 12 around the label (and ↩) for a capsule.
-    private var restWidth: CGFloat { isIcon ? 28 : 24 + rest.fittingSize.width }
+    override var ringRadius: CGFloat { bounds.height / 2 }
+
+    /// Padding 0 12 (primary) / 0 11 (ghost) around the label (and ↩).
+    private var restWidth: CGFloat { (isGhost ? 22 : 24) + rest.fittingSize.width }
     /// Copied: padding L9 R11 on the green capsule; L10 R12 on the primary.
-    private var copiedWidth: CGFloat { copied.fittingSize.width + (isIcon ? 20 : 22) }
+    private var copiedWidth: CGFloat { copied.fittingSize.width + (isGhost ? 20 : 22) }
 
     override func layout() {
         super.layout()
@@ -247,14 +236,11 @@ final class RowButton: PressableView {
         rest.frame = NSRect(x: ((bounds.width - r.width) / 2).rounded(), y: ((bounds.height - r.height) / 2).rounded(),
                             width: r.width, height: r.height)
         let c = copied.fittingSize
-        copied.frame = NSRect(x: isIcon ? 9 : 10, y: ((bounds.height - c.height) / 2).rounded(), width: c.width, height: c.height)
+        copied.frame = NSRect(x: isGhost ? 9 : 10, y: ((bounds.height - c.height) / 2).rounded(), width: c.width, height: c.height)
     }
 
     private var restFill: NSColor {
         switch style {
-        case .icon:
-            let f = HistoryStyle.iconFill
-            return HistoryStyle.white(pressed ? f.pressed : hovered ? f.hover : f.rest)
         case .primary:
             return pressed ? HistoryStyle.primaryPressed : hovered ? HistoryStyle.primaryHover : HistoryStyle.primary
         case .ghost:
@@ -263,16 +249,14 @@ final class RowButton: PressableView {
         }
     }
 
-    /// Icon button: fill white 0 / 0.10 / 0.18, glyph ink.label -> ink.primary.
     override func stateChanged(animated: Bool) {
         HistoryStyle.setFill(fill.layer, restFill, duration: animated ? 0.08 : 0)
-        glyph?.contentTintColor = hovered || pressed ? HistoryStyle.inkPrimary : HistoryStyle.inkLabel
     }
 
-    /// The primary capsule of the Enter-target row shows ↩ (SF return, 10
-    /// semibold, primary.ink at 0.5) 6 after its label.
+    /// The primary capsule that ↩ triggers shows ↩ (SF return, 10 semibold,
+    /// primary.ink at 0.5) 6 after its label.
     func setReturnGlyph(_ on: Bool) {
-        guard !isIcon, on != (returnGlyph != nil) else { return }
+        guard on != (returnGlyph != nil) else { return }
         if on {
             let g = PlainImageView()
             g.image = HistoryStyle.symbol("return", 10, .semibold)
@@ -301,7 +285,7 @@ final class RowButton: PressableView {
         NSAccessibility.post(element: self, notification: .announcementRequested,
                              userInfo: [.announcement: "Copied", .priority: NSAccessibilityPriorityLevel.high.rawValue])
         let fromFill = restFill
-        let toFill = isIcon ? HistoryStyle.successFill : HistoryStyle.primary
+        let toFill = isGhost ? HistoryStyle.successFill : HistoryStyle.primary
         let w0 = width.constant, w1 = copiedWidth
         tween?.stop()
         tween = Tween(duration: 0.16, curve: .std, step: { [weak self] e in
@@ -317,7 +301,7 @@ final class RowButton: PressableView {
     }
 
     private func hideCopied() {
-        let fromFill = isIcon ? HistoryStyle.successFill : HistoryStyle.primary
+        let fromFill = isGhost ? HistoryStyle.successFill : HistoryStyle.primary
         let w0 = width.constant
         tween?.stop()
         tween = Tween(duration: 0.2, curve: .std, step: { [weak self] e in
@@ -337,23 +321,19 @@ final class RowButton: PressableView {
     }
 }
 
-/// The edit field (A3, A9 §4, §8): plain 13 / 18 text on black 0.28, a 1 pt
-/// border (237,232,217 @0.55; error colour after a failed save), radius 8,
-/// padding 7 × 9, undo on, caret ink.primary, no focus ring. It grows with its
-/// text from 2 to 10 lines, then scrolls.
+/// The edit field (spec "Edit"): the right pane's text area becomes it. Plain
+/// 14 / 22.4 text on black 0.28, a 1 pt border (237,232,217 @0.55; error
+/// colour after a failed save), radius 8, padding 7, undo on, caret
+/// ink.primary, no focus ring. It fills the area it is given and scrolls.
 final class EditField: NSView {
     let textView: NSTextView
     private let scroll = NSScrollView()
-    private var height: NSLayoutConstraint!
-    private var width: CGFloat = 0
 
     var failed = false {
         didSet { layer?.borderColor = (failed ? HistoryStyle.error : HistoryStyle.fieldBorder).cgColor }
     }
-    var fieldHeight: CGFloat { height.constant }
 
     init(text: String) {
-        // TextKit 1, built explicitly: `fit` counts its line fragments.
         let storage = NSTextStorage()
         let layout = NSLayoutManager()
         storage.addLayoutManager(layout)
@@ -371,18 +351,19 @@ final class EditField: NSView {
         layer?.backgroundColor = HistoryStyle.fieldFill.cgColor
         layer?.masksToBounds = true
 
-        let f = HistoryStyle.font(13)
-        let p = HistoryStyle.paragraph(lineHeight: HistoryStyle.entryLineHeight,
+        let f = HistoryStyle.font(PaneLayout.detailFont)
+        let lineHeight = PaneLayout.detailLineHeight
+        let p = HistoryStyle.paragraph(lineHeight: lineHeight,
                                        direction: HistoryStore.isRightToLeft(text) ? .rightToLeft : .natural)
         let attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: HistoryStyle.inkPrimary, .paragraphStyle: p,
-                                                    .baselineOffset: HistoryStyle.lift(f, lineHeight: HistoryStyle.entryLineHeight)]
+                                                    .baselineOffset: HistoryStyle.lift(f, lineHeight: lineHeight)]
         let tv = textView
         tv.isRichText = false
         tv.importsGraphics = false
         tv.allowsUndo = true
         tv.drawsBackground = false
         tv.focusRingType = .none
-        tv.textContainerInset = NSSize(width: 9, height: 7)
+        tv.textContainerInset = NSSize(width: 7, height: 7)
         tv.isVerticallyResizable = true
         tv.isHorizontallyResizable = false
         tv.autoresizingMask = [.width]
@@ -415,9 +396,7 @@ final class EditField: NSView {
         scroll.documentView = tv
         scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
-        height = heightAnchor.constraint(equalToConstant: HistoryLayout.editorHeight(lines: 2))
         NSLayoutConstraint.activate([
-            height,
             scroll.topAnchor.constraint(equalTo: topAnchor, constant: 1),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
             scroll.leftAnchor.constraint(equalTo: leftAnchor, constant: 1),
@@ -426,69 +405,18 @@ final class EditField: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Size the field for its text at `width` (the row's text column).
-    func fit(width w: CGFloat? = nil) {
-        if let w = w { width = w }
-        guard width > 0, let lm = textView.layoutManager, let c = textView.textContainer else { return }
-        let inner = width - 2
-        if abs(textView.frame.width - inner) > 0.5 { textView.setFrameSize(NSSize(width: inner, height: textView.frame.height)) }
-        c.size = NSSize(width: max(1, inner - 18), height: CGFloat.greatestFiniteMagnitude)
-        lm.ensureLayout(for: c)
-        var lines = 0
-        lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(for: c)) { _, _, _, _, _ in lines += 1 }
-        if lm.extraLineFragmentTextContainer != nil { lines += 1 }  // an empty last line
-        let h = HistoryLayout.editorHeight(lines: lines)
-        if abs(height.constant - h) > 0.5 { height.constant = h }
-        // The text view fills the field, so a click below a short text still lands in it.
-        textView.minSize = NSSize(width: 0, height: h - 2)
-        textView.scrollRangeToVisible(textView.selectedRange())
-    }
-
-    /// The caret's line, in the field's coordinates.
-    func caretRect() -> NSRect {
-        guard let lm = textView.layoutManager else { return bounds }
-        let length = (textView.string as NSString).length
-        let loc = textView.selectedRange().location
-        var line: NSRect
-        if length == 0 || (loc >= length && lm.extraLineFragmentTextContainer != nil) {
-            line = lm.extraLineFragmentTextContainer != nil ? lm.extraLineFragmentRect : .zero
-        } else {
-            let glyph = lm.glyphIndexForCharacter(at: min(loc, length - 1))
-            line = lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-        }
-        let o = textView.textContainerOrigin
-        line.origin.x += o.x
-        line.origin.y += o.y
-        return convert(line, from: textView)
+    /// The text view spans the field: a click below a short text still lands in it.
+    override func layout() {
+        super.layout()
+        let inner = scroll.contentSize
+        if abs(textView.frame.width - inner.width) > 0.5 { textView.setFrameSize(NSSize(width: inner.width, height: textView.frame.height)) }
+        textView.minSize = NSSize(width: 0, height: inner.height)
     }
 
     /// Put the caret at the end of the text.
     func caretToEnd() {
         textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
         textView.scrollRangeToVisible(textView.selectedRange())
-    }
-}
-
-/// Rounded fills drawn under an entry's text: the learned-word highlight
-/// (A4). A view of its own, outside the text storage, so Copy never sees it.
-final class HighlightView: NSView {
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func isAccessibilityElement() -> Bool { false }
-
-    func show(_ rects: [CGRect], color: NSColor, radius: CGFloat) {
-        wantsLayer = true
-        layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for r in rects {
-            let l = CALayer()
-            l.frame = r
-            l.cornerRadius = radius
-            l.backgroundColor = color.cgColor
-            layer?.addSublayer(l)
-        }
-        CATransaction.commit()
     }
 }
 

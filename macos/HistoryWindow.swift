@@ -141,11 +141,11 @@ final class HistoryRootView: NSView {
     }
 }
 
-/// The 44 pt header: mark, title, close. It is the window's drag area.
+/// The 44 pt header: mark, title, close, and its bottom line. It is the
+/// window's drag area.
 final class HeaderView: NSView {
     let close = CloseButton()
     private let separator = HistoryStyle.line()
-    private var scrolled = false
 
     init() {
         super.init(frame: .zero)
@@ -156,7 +156,6 @@ final class HeaderView: NSView {
         title.translatesAutoresizingMaskIntoConstraints = false
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        separator.alphaValue = 0
         for v in [mark, title, close, separator] as [NSView] { addSubview(v) }
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 44),
@@ -187,39 +186,31 @@ final class HeaderView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
-
-    /// The bottom separator shows only while the list is scrolled (120 ms, linear).
-    func setScrolled(_ on: Bool) {
-        guard on != scrolled else { return }
-        scrolled = on
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.12
-            ctx.timingFunction = CAMediaTimingFunction(name: .linear)
-            separator.animator().alphaValue = on ? 1 : 0
-        }
-    }
 }
 
 typealias FooterHint = (key: String, label: String)
 
-/// The 32 pt footer: keycap hints on the left, one right-aligned.
+/// The 32 pt footer: keycap hints on the left, a line of text on the right
+/// (11, ink.secondary).
 final class FooterView: NSView {
     private let leading = NSStackView()
-    private let trailing = NSStackView()
+    private let trailing = HistoryStyle.label("", HistoryStyle.font(11), HistoryStyle.inkSecondary)
 
     init() {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let line = HistoryStyle.line()
         addSubview(line)
-        for s in [leading, trailing] {
-            s.orientation = .horizontal
-            s.alignment = .centerY
-            s.spacing = 16
-            s.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(s)
-        }
+        leading.orientation = .horizontal
+        leading.alignment = .centerY
+        leading.spacing = 16
+        leading.translatesAutoresizingMaskIntoConstraints = false
         leading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        trailing.translatesAutoresizingMaskIntoConstraints = false
+        trailing.alignment = .right
+        trailing.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(leading)
+        addSubview(trailing)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 32),
             line.topAnchor.constraint(equalTo: topAnchor),
@@ -234,11 +225,10 @@ final class FooterView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func setHints(_ hints: [FooterHint], trailing end: FooterHint?) {
+    func setHints(_ hints: [FooterHint], trailingText: String) {
         leading.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        trailing.arrangedSubviews.forEach { $0.removeFromSuperview() }
         hints.forEach { leading.addArrangedSubview(FooterView.hint($0)) }
-        if let end = end { trailing.addArrangedSubview(FooterView.hint(end)) }
+        trailing.stringValue = trailingText
     }
 
     /// Keycap (18 tall, min 18 wide, radius 5, padding 0 5), 6 pt, label.

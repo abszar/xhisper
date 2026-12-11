@@ -115,55 +115,13 @@ enum HistoryLayout {
         return e
     }
 
-    // MARK: Rows (A9 §2, §4, §8)
-
-    /// Row background (white alpha): 0.04 hover, 0.06 Enter target or editing,
-    /// 0.08 Enter target + hover.
-    static func rowFill(target: Bool, hovered: Bool) -> CGFloat {
-        switch (target, hovered) {
-        case (true, true): return 0.08
-        case (true, false): return 0.06
-        case (false, true): return 0.04
-        default: return 0
-        }
-    }
-
-    /// Lines shown before "Show more": 6 on the Enter-target row, 3 elsewhere.
-    static func clampLines(target: Bool) -> Int { target ? 6 : 3 }
-
-    /// The text's height in lines once clamped (0 clamp = expanded).
-    static func shownLines(_ lines: Int, clamp: Int) -> Int {
-        clamp > 0 ? min(max(1, lines), clamp) : max(1, lines)
-    }
-
-    /// Where to cut a clamped entry so it can end in "…" (A9 "Truncation").
-    /// A text container truncates only a line whose own paragraph runs on, so
-    /// when the last visible line ends at a paragraph break (`visibleEnd`, the
-    /// UTF-16 end of that line, newline included) and text follows, the shown
-    /// copy is cut before that newline and gets "…". nil: the line wraps
-    /// mid-paragraph (the container truncates it) or nothing follows.
-    static func paragraphCut(_ utf16: [UInt16], visibleEnd: Int) -> Int? {
-        guard visibleEnd > 0, visibleEnd < utf16.count else { return nil }
-        let last = utf16[visibleEnd - 1]
-        guard last == 0x0A || last == 0x2029 || last == 0x0D else { return nil }
-        // A CRLF break: cut before both.
-        if last == 0x0A, visibleEnd >= 2, utf16[visibleEnd - 2] == 0x0D { return visibleEnd - 2 }
-        return visibleEnd - 1
-    }
+    // MARK: Selection, edit, toasts, live arrival (A3, A4, A7)
 
     /// ↑ / ↓: the Enter target moves by `delta` rows and stops at either end.
     static func moveTarget(_ index: Int, by delta: Int, count: Int) -> Int {
         guard count > 0 else { return 0 }
         return max(0, min(count - 1, index + delta))
     }
-
-    // MARK: Edit, toasts, live arrival (A3, A4, A7)
-
-    /// The edit field's lines: grows with its text from 2 up to 10, then scrolls.
-    static func editorLines(_ lines: Int) -> Int { max(2, min(10, lines)) }
-
-    /// The edit field's height: 18 pt lines, padding 7 above and below, 1 pt border.
-    static func editorHeight(lines: Int) -> CGFloat { CGFloat(editorLines(lines)) * 18 + 14 + 2 }
 
     /// What a change of the history file does to the shown list.
     enum Arrival: Equatable {
@@ -246,6 +204,13 @@ enum HistoryLayout {
     static func keptLabel(count: Int, size: Int) -> String {
         if size <= 0 { return "History is off" }
         return count > size ? "\(count) kept" : "\(count) of \(size) kept"
+    }
+
+    /// The empty state's line, with the real history-size.
+    static func emptyBody(size: Int) -> String {
+        if size <= 0 { return "History is off (history-size : 0 in xhisperrc)." }
+        let kept = size == 1 ? "Your last dictation" : "Your last \(size) dictations"
+        return "Hold your dictation hotkey and speak. \(kept) will show up here."
     }
 
     /// The footer's key hints on the History tab.

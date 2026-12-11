@@ -18,7 +18,6 @@ enum HistoryStyle {
     static let focus = srgb(237, 232, 217, 0.60)
     static let keycap = white(0.08)
     static let closeFill: (rest: CGFloat, hover: CGFloat, pressed: CGFloat) = (0.08, 0.16, 0.24)
-    static let iconFill: (rest: CGFloat, hover: CGFloat, pressed: CGFloat) = (0, 0.10, 0.18)
     static let ghostFill: (rest: CGFloat, hover: CGFloat, pressed: CGFloat) = (0.10, 0.18, 0.26)
     static let primary = srgb(237, 232, 217)
     static let primaryHover = srgb(248, 244, 233)
@@ -37,7 +36,6 @@ enum HistoryStyle {
     static let arrivalHighlight = srgb(237, 232, 217, 0.10)
     static let dim: CGFloat = 0.40
     static let radius: CGFloat = 19  // the pill's end radius
-    static let entryLineHeight: CGFloat = 18
 
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -81,23 +79,24 @@ enum HistoryStyle {
                                                    .baselineOffset: lift(font, lineHeight: lineHeight)])
     }
 
-    /// An entry as the list shows it (A9 "Lists", "RTL"): 13 / 18 ink.primary,
-    /// list lines with the bullet (ink.secondary) in a 16 pt hanging column,
-    /// the writing direction of the whole entry from its first strong character.
-    static func entry(_ text: String) -> NSAttributedString {
-        let f = font(13)
+    /// An entry's text (A9 "Lists", "RTL"): ink.primary at `size` on a fixed
+    /// `lineHeight`, list lines with the bullet (ink.secondary) in a 16 pt
+    /// hanging column, the writing direction of the whole entry from its first
+    /// strong character. The right pane uses 14 / 22.4.
+    static func entry(_ text: String, size: CGFloat = 13, lineHeight: CGFloat = 18) -> NSAttributedString {
+        let f = font(size)
         let direction: NSWritingDirection = HistoryStore.isRightToLeft(text) ? .rightToLeft : .leftToRight
         let lines = HistoryStore.displayLines(text)
         let out = NSMutableAttributedString()
         for (i, line) in lines.enumerated() {
-            let p = paragraph(lineHeight: entryLineHeight, direction: direction)
+            let p = paragraph(lineHeight: lineHeight, direction: direction)
             if line.bullet != nil {
                 p.headIndent = 16
                 p.tabStops = [NSTextTab(textAlignment: .natural, location: 16)]
                 p.defaultTabInterval = 16
             }
             var attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: inkPrimary, .paragraphStyle: p,
-                                                        .baselineOffset: lift(f, lineHeight: entryLineHeight)]
+                                                        .baselineOffset: lift(f, lineHeight: lineHeight)]
             if let bullet = line.bullet {
                 attrs[.foregroundColor] = inkSecondary
                 out.append(NSAttributedString(string: bullet + "\t", attributes: attrs))

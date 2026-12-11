@@ -121,6 +121,9 @@ check(Config.int("typing-wpm", default: 40, in: "typing-wpm :") == 40, "config: 
 check(Config.enabled("stats", in: "") && Config.enabled("stats", in: "stats :") && Config.enabled("stats", in: "stats : true")
       && !Config.enabled("stats", in: "stats : false") && !Config.enabled("stats", in: "stats : yes"), "config: stats switch rule")
 check(Config.load("/nonexistent/xhisperrc") == "", "config: unreadable file is empty")
+// history-size as xhisper.sh uses it: 20 when absent, else the number, anything else 0 (off).
+check(Config.historySize(in: "") == 20 && Config.historySize(in: rc) == 30, "history-size: default 20, set value")
+check(Config.historySize(in: "history-size : 0") == 0 && Config.historySize(in: "history-size : lots") == 0 && Config.historySize(in: "history-size :") == 0, "history-size: 0, not a number, empty")
 
 // List display lines (design A9 section 8, "Lists").
 func lines(_ t: String) -> [String] { HistoryStore.displayLines(t).map { ($0.bullet ?? "~") + "|" + $0.text } }
@@ -281,32 +284,13 @@ check(HistoryLayout.resize(start, edges: .left, dx: 200, dy: 0, visible: screenV
 check(HistoryLayout.resize(start, edges: .bottom, dx: 0, dy: -50, visible: screenVisible) == CGRect(x: 396, y: 85, width: 720, height: 550), "bottom edge grows down, top fixed")
 check(HistoryLayout.resize(start, edges: .top, dx: 0, dy: 1000, visible: screenVisible).height == 742, "top edge stops at max height")
 
-// --- History rows (design A9 §2, §4, §8) ---
-check(HistoryLayout.rowFill(target: false, hovered: false) == 0, "row at rest: no fill")
-check(HistoryLayout.rowFill(target: false, hovered: true) == 0.04, "row hover: white 0.04")
-check(HistoryLayout.rowFill(target: true, hovered: false) == 0.06, "Enter-target row: white 0.06")
-check(HistoryLayout.rowFill(target: true, hovered: true) == 0.08, "Enter target + hover: white 0.08")
-check(HistoryLayout.clampLines(target: true) == 6 && HistoryLayout.clampLines(target: false) == 3, "clamp 6 on the target row, 3 elsewhere")
-check(HistoryLayout.shownLines(10, clamp: 3) == 3, "long text clamped")
-check(HistoryLayout.shownLines(2, clamp: 6) == 2, "short text keeps its lines")
-check(HistoryLayout.shownLines(10, clamp: 0) == 10, "expanded shows every line")
-check(HistoryLayout.shownLines(0, clamp: 3) == 1, "empty text still one line")
+// --- History list moves (↑/↓) ---
 check(HistoryLayout.moveTarget(0, by: -1, count: 5) == 0, "up from the newest stays")
 check(HistoryLayout.moveTarget(0, by: 1, count: 5) == 1, "down moves to the next row")
 check(HistoryLayout.moveTarget(4, by: 1, count: 5) == 4, "down from the last stays")
 check(HistoryLayout.moveTarget(3, by: 0, count: 0) == 0, "no rows: target 0")
 check(HistoryLayout.moveTarget(7, by: -1, count: 3) == 2, "target past the end is pulled back")
-let fourLines = Array("aaa\nbbb\nccc\nddd".utf16)
-check(HistoryLayout.paragraphCut(fourLines, visibleEnd: 12) == 11, "clamp ends at a paragraph break: cut before the newline")
-check(HistoryLayout.paragraphCut(fourLines, visibleEnd: 10) == nil, "clamp ends mid-paragraph: the container truncates")
-check(HistoryLayout.paragraphCut(fourLines, visibleEnd: 15) == nil, "nothing hidden after the last line")
-check(HistoryLayout.paragraphCut(Array("\nb".utf16), visibleEnd: 1) == 0, "empty first line: cut at 0")
-check(HistoryLayout.paragraphCut(Array("a\r\nb".utf16), visibleEnd: 3) == 1, "CRLF break: cut before both")
-check(HistoryLayout.paragraphCut(fourLines, visibleEnd: 0) == nil, "no visible text: no cut")
-// Edit field, live arrival, learned-word highlight (A3, A7, A4)
-check(HistoryLayout.editorLines(1) == 2 && HistoryLayout.editorLines(5) == 5 && HistoryLayout.editorLines(14) == 10,
-      "edit field: 2 to 10 lines")
-check(HistoryLayout.editorHeight(lines: 3) == 70, "edit field: 3 lines = 54 + padding 14 + border 2")
+// Live arrival, learned-word highlight (A7, A4)
 let ea = HistoryEntry(time: "t1", text: "a"), eb = HistoryEntry(time: "t2", text: "b"), ec = HistoryEntry(time: "t3", text: "c")
 let ed = HistoryEntry(time: "t4", text: "d"), ee = HistoryEntry(time: "t5", text: "e")
 check(HistoryLayout.arrival(shown: [ec, eb, ea], file: [ec, eb, ea]) == .same, "arrival: unchanged file")
@@ -346,6 +330,13 @@ check(HistoryLayout.selectionAfterRebuild(selected: savedEdit, wasIndex: 0, file
 check(HistoryLayout.selectionAfterRebuild(selected: listed[2], wasIndex: 2, file: [e("new", "n")], pinned: true) == 0, "pinned but gone: newest")
 check(HistoryLayout.keptLabel(count: 8, size: 20) == "8 of 20 kept" && HistoryLayout.keptLabel(count: 25, size: 20) == "25 kept" && HistoryLayout.keptLabel(count: 5, size: 0) == "History is off", "footer right text")
 check(HistoryLayout.keptLabel(count: 20, size: 20) == "20 of 20 kept", "footer: full history")
+check(HistoryLayout.keptLabel(count: 3, size: -1) == "History is off", "footer: a negative history-size is off too")
+check(HistoryLayout.emptyBody(size: 20) == "Hold your dictation hotkey and speak. Your last 20 dictations will show up here.", "empty state: history-size in its copy")
+check(HistoryLayout.emptyBody(size: 1) == "Hold your dictation hotkey and speak. Your last dictation will show up here.", "empty state: one kept")
+check(HistoryLayout.emptyBody(size: 0) == "History is off (history-size : 0 in xhisperrc).", "empty state: history off")
+// App name when the app has none to give (uninstalled): the last part of its id.
+check(HistoryStore.fallbackAppName("com.example.gone") == "gone" && HistoryStore.fallbackAppName("Terminal") == "Terminal", "fallback app name: last part of the id")
+check(HistoryStore.fallbackAppName("org.foo.") == "foo" && HistoryStore.fallbackAppName("") == "", "fallback app name: trailing dot, empty id")
 func hints(_ h: [(key: String, label: String)]) -> [String] { h.map { $0.key + " " + $0.label } }
 check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: true)) == ["↑↓ Move", "↩ Paste", "esc Close"], "footer: history")
 check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: false)) == ["↑↓ Move", "↩ Copy", "esc Close"], "footer: no paste target")

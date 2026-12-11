@@ -120,6 +120,12 @@ enum HistoryStore {
             .filter { !$0.isEmpty && $0 != "-" && $0 != "*" && $0 != "\u{2022}" }.count
     }
 
+    /// The name shown for an app that gives none (no longer installed): the
+    /// last non-empty part of its bundle id ("com.example.gone" -> "gone").
+    static func fallbackAppName(_ bundleID: String) -> String {
+        bundleID.split(separator: ".").last.map(String.init) ?? bundleID
+    }
+
     /// "1 word", "N words".
     static func wordsLabel(_ n: Int) -> String { n == 1 ? "1 word" : "\(n) words" }
 

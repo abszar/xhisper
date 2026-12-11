@@ -72,4 +72,12 @@ enum Config {
         let v = value(key, in: text) ?? ""
         return v.isEmpty || v == "true"
     }
+
+    /// history-size as xhisper.sh uses it: 20 when the key is absent, else its
+    /// number; anything that is not a number counts as 0, which turns history
+    /// off (`[ "$history_size" -gt 0 ]` fails there too).
+    static func historySize(in text: String) -> Int {
+        guard let v = value("history-size", in: text) else { return 20 }
+        return Int(v) ?? 0
+    }
 }
