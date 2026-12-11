@@ -76,6 +76,9 @@ sudo apt install pipewire jq curl ffmpeg gcc xclip python3 python3-gi gir1.2-gtk
 sudo apt install wl-clipboard
 ```
 
+`jq` must be 1.6 or newer (Ubuntu 22.04 and later ship it; macOS gets 1.7 from
+Homebrew): the auto-edit request is built with `jq --rawfile`.
+
 `xdotool` / `x11-utils` (for `xprop`) are what let xhisper see which window is
 focused, which drives tone adaptation and the terminal paste shortcut. Without
 them everything still works, just with the default tone and Ctrl+V everywhere.

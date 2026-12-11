@@ -64,6 +64,11 @@ CONTEXT_FILE="$RUNTIME_DIR/screen-context.txt"
 BEFORE_FILE="$RUNTIME_DIR/caret-before.txt"
 LLM_REQUEST="$RUNTIME_DIR/llm-request.json"
 TRANSCRIPT_FILE="$RUNTIME_DIR/transcript.txt"
+# The language Whisper heard (for stats.jsonl), written by transcribe().
+LANGUAGE_FILE="$RUNTIME_DIR/stt-language.txt"
+# The auto-edit system prompt (vocabulary, screen context), 0600, so it never
+# is an argument of a process; removed right after the call.
+LLM_SYSTEM_FILE="$RUNTIME_DIR/llm-system.txt"
 WINDOW_FILE="$RUNTIME_DIR/active-window.txt"
 WINDOW_CLASS_FILE="$RUNTIME_DIR/active-window-class.txt"
 export XHISPER_STOPFILE="$STOPFILE"
@@ -75,6 +80,10 @@ export XHISPER_HISTORYFLAG="$HISTORYFLAG"
 # the state dir, 0600, trimmed to history-size entries.
 HISTORY_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/xhisper/history.jsonl"
 export XHISPER_HISTORY_FILE="$HISTORY_FILE"
+# Stats (the History window's Stats tab): one line per dictation, counts and
+# timings only, never any text. 0600, appended, never trimmed.
+STATS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/xhisper/stats.jsonl"
+export XHISPER_STATS_FILE="$STATS_FILE"
 
 usage() {
   cat <<EOF
@@ -216,6 +225,7 @@ start_sound=""
 stop_sound=""
 cancel_sound=""
 history_size=20
+stats="true"
 learn_words="false"
 screen_context="false"
 smart_spacing="true"
@@ -277,6 +287,8 @@ if [ -f "$CONFIG_FILE" ]; then
       stop-sound) stop_sound="$value" ;;
       cancel-sound) cancel_sound="$value" ;;
       history-size) history_size="$value" ;;
+      # On when empty or true; any other value turns it off.
+      stats) stats="${value:-true}" ;;
       learn-words) learn_words="$value" ;;
       screen-context) screen_context="$value" ;;
       smart-spacing) smart_spacing="$value" ;;
@@ -417,6 +429,8 @@ fail() {
   log_line "=== Error ==="
   log_line "$message"
   echo "xhisper: $message" >&2
+  # A failure once a recording exists counts as a dictation in the stats.
+  [ -n "$REC_PID" ] && write_stats failed "${RECORDING_DURATION:-$(get_duration "$RECORDING")}" 0 0 "" "" ""
   show_status error --timeout 2500
   FINAL_OVERLAY=1
   exit 1
@@ -574,17 +588,43 @@ resume_media() {
 }
 
 # Append one dictation to the history and keep only the last history_size.
+# $2 is the app (window class), left out when empty. The text reaches jq on
+# stdin (printf is a builtin), never in its arguments, which `ps` shows.
 save_history() {
   [ "$history_size" -gt 0 ] 2>/dev/null || return 0
   (
     umask 077
     mkdir -p "$(dirname "$HISTORY_FILE")" || exit 0
-    jq -nc --arg time "$(date '+%Y-%m-%dT%H:%M:%S%z')" --arg text "$1" \
-      '{time: $time, text: $text}' >> "$HISTORY_FILE" || exit 0
+    printf '%s' "$1" | jq -Rsc --arg time "$(date '+%Y-%m-%dT%H:%M:%S%z')" --arg app "$2" \
+      '{time: $time, text: .} + (if $app == "" then {} else {app: $app} end)' >> "$HISTORY_FILE" || exit 0
     if [ "$(wc -l < "$HISTORY_FILE")" -gt "$history_size" ]; then
       tail -n "$history_size" "$HISTORY_FILE" > "$HISTORY_FILE.tmp" &&
         mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
     fi
+  )
+}
+
+# Words of a text: whitespace-separated tokens, a lone list marker (- * •) aside.
+count_words() {
+  printf '%s' "$1" | LC_ALL=C awk '{ for (i = 1; i <= NF; i++) if ($i != "-" && $i != "*" && $i != "\342\200\242") n++ } END { print n + 0 }'
+}
+
+# One line per run in stats.jsonl: counts and timings only, never any text.
+# write_stats OUTCOME SECONDS WORDS RAW_WORDS APP LANGUAGE STOP_TO_PASTE
+write_stats() {
+  [ "$stats" = "true" ] || return 0
+  [ "$STATS_DONE" = "1" ] && return 0
+  STATS_DONE=1
+  (
+    umask 077
+    mkdir -p "$(dirname "$STATS_FILE")" || exit 0
+    jq -nc --arg time "$(date '+%Y-%m-%dT%H:%M:%S%z')" --arg outcome "$1" --arg seconds "$2" \
+      --arg words "$3" --arg raw "$4" --arg app "$5" --arg language "$6" --arg stp "$7" \
+      '{time: $time, event: "dictation", outcome: $outcome,
+        seconds: ((($seconds | tonumber? // 0) * 100 | round) / 100),
+        words: ($words | tonumber? // 0), raw_words: ($raw | tonumber? // 0),
+        app: $app, language: $language,
+        stop_to_paste: (if $stp == "" then null else ($stp | tonumber? // null) end)}' >> "$STATS_FILE"
   )
 }
 
@@ -768,6 +808,12 @@ stt_request() {
   curl_auth_config "$stt_api_key" | curl -K - "${curl_args[@]}"
 }
 
+# The language a verbose_json response names (last document), lowercased, or
+# nothing. Groq gives a full name ("english").
+response_language() {
+  printf '%s' "$1" | jq -s -r '.[-1].language // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]'
+}
+
 # Mean avg_logprob of a verbose_json response, weighted by segment length.
 stt_logprob() {
   jq -s -r '.[-1].segments // empty | map({d: ((.end - .start) | if . > 0 then . else 0.01 end), l: .avg_logprob})
@@ -809,6 +855,13 @@ recheck_language() {
   else
     choice="first"
   fi
+  # The language for stats.jsonl: English when its text won, else what
+  # auto-detect heard when the text stays as heard.
+  if [ "$choice" = "en" ]; then
+    printf 'en' > "$LANGUAGE_FILE"
+  elif [ -n "$auto_lang" ]; then
+    printf '%s' "$auto_lang" | tr '[:upper:]' '[:lower:]' > "$LANGUAGE_FILE"
+  fi
   log_line "Language recheck: en $(LC_ALL=C awk -v v="${en_lp:-0}" 'BEGIN { printf "%.2f", v }'), ${auto_lang:-?} $(LC_ALL=C awk -v v="${auto_lp:-0}" 'BEGIN { printf "%.2f", v }') -> $([ "$choice" = en ] && echo English || echo "kept as heard")"
   if [ "$choice" = "en" ]; then printf '%s' "$en_text"; else printf '%s' "$first"; fi
 }
@@ -825,12 +878,26 @@ transcribe() {
     model=$([ "$is_long_recording" = "1" ] && echo "whisper-large-v3" || echo "whisper-large-v3-turbo")
   fi
 
+  # Stats want the spoken language: ask the auto-picked Groq models for
+  # verbose_json (it still carries .text) when no language is configured.
+  local format=""
+  [ "$stats" = "true" ] && [ -z "$stt_model" ] && [ -z "$language" ] && format="verbose_json"
+
   local raw_response
-  raw_response=$(stt_request "$recording" "$model" "$language" "" "$(whisper_prompt)")
+  raw_response=$(stt_request "$recording" "$model" "$language" "$format" "$(whisper_prompt)")
   # A retried request prints both bodies, so only the last document counts.
   local transcription
   transcription=$(printf '%s' "$raw_response" | jq -s -r '.[-1].text // empty' 2>/dev/null | sed 's/^ //')
   transcription=$(strip_prompt_echo "$transcription")
+
+  # Before the recheck, which overwrites it when it runs.
+  if [ -n "$format" ]; then
+    printf '%s' "$(response_language "$raw_response")" > "$LANGUAGE_FILE"
+  elif [ -n "$language" ] && [ -z "$stt_model" ]; then
+    printf '%s' "$language" > "$LANGUAGE_FILE"
+  else
+    : > "$LANGUAGE_FILE"
+  fi
 
   # Only with the auto-picked Groq models: the recheck names whisper-large-v3.
   if [ -n "$transcription" ] && [ "$language" = "en" ] && [ -z "$stt_model" ] && looks_foreign "$transcription"; then
@@ -1050,6 +1117,17 @@ known, out = set(words(raw)), words(edited)
 print(100 if len(out) < 6 else round(100 * sum(w in known for w in out) / len(out)))'
 }
 
+# Chat-completions body. The user message comes on stdin and the system prompt
+# from a 0600 file, so neither is ever an argument of a process (ps).
+# --rawfile needs jq 1.6 or newer.
+llm_request_body() {
+  jq -Rs --rawfile system "$1" --arg model "$2" '{
+    model: $model,
+    messages: [ { role: "system", content: $system }, { role: "user", content: . } ],
+    temperature: 0
+  }'
+}
+
 auto_edit_text() {
   local raw_text="$1"
   local tone="$2"
@@ -1060,19 +1138,14 @@ auto_edit_text() {
   system_prompt=$(build_edit_prompt "$tone" "$dict_words" "$SCREEN_CONTEXT")
 
   # Body goes through a file in the 0700 runtime dir: it keeps the transcript
-  # out of `ps` and leaves stdin free for the auth header.
+  # out of `ps` and leaves stdin free for the auth header. Building it, the
+  # dictation goes to jq on stdin and the system prompt in a 0600 file.
   # The tags mark the dictation as data: without them, a dictated question shown
   # next to a chat on screen (screen-context) got answered instead of cleaned.
-  jq -n --arg system "$system_prompt" --arg text "<transcript>
-$raw_text
-</transcript>" --arg model "$llm_model" '{
-    model: $model,
-    messages: [
-      { role: "system", content: $system },
-      { role: "user", content: $text }
-    ],
-    temperature: 0
-  }' > "$LLM_REQUEST" 2>/dev/null
+  ( umask 077; printf '%s' "$system_prompt" > "$LLM_SYSTEM_FILE" )
+  printf '<transcript>\n%s\n</transcript>' "$raw_text" \
+    | llm_request_body "$LLM_SYSTEM_FILE" "$llm_model" > "$LLM_REQUEST" 2>/dev/null
+  rm -f "$LLM_SYSTEM_FILE"
 
   local response
   response=$(curl_auth_config "$llm_api_key" | curl -K - -s -X POST "${llm_url}/chat/completions" \
@@ -1344,9 +1417,12 @@ PYEOF
 
 # Cleanup
 CLEANED_UP=0
+STATS_DONE=0
 FINAL_OVERLAY=0
 TRANSCRIBE_PID=""
 WINDOW_PID=""
+# Set once the recorder starts (fail() counts a dictation only after that).
+REC_PID=""
 cleanup() {
   [ "$CLEANED_UP" -eq 1 ] && return
   CLEANED_UP=1
@@ -1364,7 +1440,7 @@ cleanup() {
   # every 25 ms) and must still see it to rise into the window. The next run
   # clears it before its own pill comes up.
   [ "${KEY_RC:-0}" -eq 5 ] || rm -f "$HISTORYFLAG"
-  rm -f "$RECORDING" "$PIDFILE" "$STOPFILE" "$SUBMITFILE" "$LLM_REQUEST" "$CONTEXT_FILE" "$BEFORE_FILE" "$TRANSCRIPT_FILE" "$WINDOW_FILE" "$WINDOW_CLASS_FILE" "$RUNTIME_DIR/xhisper.listening" "$RUNTIME_DIR/xhisper.cancel"
+  rm -f "$RECORDING" "$PIDFILE" "$STOPFILE" "$SUBMITFILE" "$LLM_REQUEST" "$LLM_SYSTEM_FILE" "$CONTEXT_FILE" "$BEFORE_FILE" "$TRANSCRIPT_FILE" "$LANGUAGE_FILE" "$WINDOW_FILE" "$WINDOW_CLASS_FILE" "$RUNTIME_DIR/xhisper.listening" "$RUNTIME_DIR/xhisper.cancel"
   if [ -n "$SAVED_CLIPBOARD" ]; then
     printf '%s' "$SAVED_CLIPBOARD" | $CLIP_COPY
   fi
@@ -1494,6 +1570,7 @@ if [ "$KEY_RC" -eq 4 ] || [ "$KEY_RC" -eq 5 ]; then
   # On 5 the pill is already animating into the history window: leave it be.
   [ "$KEY_RC" -eq 4 ] && show_status cancelled --timeout 1200
   FINAL_OVERLAY=1
+  write_stats cancelled "$(get_duration "$RECORDING")" 0 0 "" "" ""
   exit 0
 fi
 
@@ -1565,6 +1642,7 @@ if is_silent "$RECORDING"; then
   # Longer than the other final pills: it carries the History button.
   show_status silent --timeout 3500
   FINAL_OVERLAY=1
+  write_stats silent "$RECORDING_DURATION" 0 0 "" "" ""
   rm -f "$RECORDING"
   exit 0
 fi
@@ -1589,6 +1667,9 @@ IS_TERMINAL=0
 is_terminal_window "$ACTIVE_CLASS" "$ACTIVE_WINDOW" && IS_TERMINAL=1
 log_line "=== Window ==="
 log_line "Class: [$ACTIVE_CLASS] Title: [$ACTIVE_WINDOW] Terminal: [$IS_TERMINAL]"
+
+# Words before auto-edit, for the stats ("words trimmed").
+RAW_WORDS=$(count_words "$TRANSCRIPTION")
 
 # AI auto-editing
 if [ "$auto_edit" = "true" ]; then
@@ -1616,7 +1697,7 @@ if [ "$OS" != "Darwin" ]; then
   done
 fi
 
-save_history "$TRANSCRIPTION"
+save_history "$TRANSCRIPTION" "$ACTIVE_CLASS"
 PASTE_TEXT="$TRANSCRIPTION"
 if [ -n "$BEFORE_PID" ]; then
   wait "$BEFORE_PID" 2>/dev/null
@@ -1629,6 +1710,8 @@ if [ -n "$BEFORE_PID" ]; then
   rm -f "$BEFORE_FILE"
 fi
 paste "$PASTE_TEXT" "$IS_TERMINAL"
+# Measured right after the paste keystroke, before a --send Return.
+STOP_TO_PASTE=$(elapsed_since "$STOP_TIME")
 # --send: Enter after the paste. The app fetches the clipboard asynchronously
 # (a terminal's bracketed paste too), so an Enter right behind Ctrl+V could be
 # handled before the text arrives: give it a moment first.
@@ -1650,7 +1733,9 @@ if [ -f "$SUBMITFILE" ]; then
 fi
 # The wait the user actually feels: from releasing/stopping to the paste.
 log_line "=== Total ==="
-log_line "Stop to paste: $(elapsed_since "$STOP_TIME")s"
+log_line "Stop to paste: ${STOP_TO_PASTE}s"
+write_stats pasted "$RECORDING_DURATION" "$(count_words "$TRANSCRIPTION")" "$RAW_WORDS" "$ACTIVE_CLASS" \
+  "$(cat "$LANGUAGE_FILE" 2>/dev/null)" "$STOP_TO_PASTE"
 
 # Watch the field for a minute and learn the words the user corrects in it.
 # The text goes over stdin, never argv, so it stays out of `ps`.

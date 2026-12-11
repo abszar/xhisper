@@ -55,6 +55,16 @@ history-size             : 20
 # Empty follows GNOME's text scaling (1.25 with Large Text), like other apps.
 history-scale            :
 
+# Stats:
+# Count each dictation for the Stats tab of the History window: when, how long
+# you spoke, how many words were pasted (and before auto-edit), the app, the
+# language, the time from stop to paste, and words learned. Counts only, never
+# your text. Kept 0600 in ~/.local/state/xhisper/stats.jsonl, never trimmed.
+# false = nothing is written; the tab still shows what was recorded.
+stats                    : true
+# Typing speed (words per minute) behind "typing would have taken".
+typing-wpm               : 40
+
 # Learning:
 # After each paste, follow the text field for a minute (AT-SPI on Linux, the
 # Accessibility API on macOS) and learn the words you correct in it - e.g. fix "to Ziam" into
