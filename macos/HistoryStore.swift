@@ -33,31 +33,95 @@ enum HistoryStore {
         return s.split(separator: "\n").compactMap(parse).reversed()
     }
 
-    /// Time label for a history row (design A9 "Times"): "Just now" under 1 min, "N min ago"
-    /// under 60 min, "N h ago" under 6 h, then "Today 09:12", "Yesterday 14:03", "Mon 17:20"
-    /// under 7 days, else "12 Oct 09:30". Clock is 24 h HH:mm (not locale-templated).
-    /// Future stamps (clock skew) read "Just now"; an unparsable stamp is returned as is.
-    static func describe(_ stamp: String, now: Date = Date(), calendar: Calendar = .current) -> String {
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
-        guard let when = parser.date(from: stamp) else { return stamp }
-        let age = now.timeIntervalSince(when)
-        if age < 60 { return "Just now" }
-        if age < 3600 { return "\(Int(age / 60)) min ago" }
-        if age < 6 * 3600 { return "\(Int(age / 3600)) h ago" }
+    // MARK: Times (spec "History tab"). Clocks are 24 h HH:mm, English names,
+    // not locale-templated. A stamp in the future (clock skew) is "now".
+
+    private static let parser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
+        return f
+    }()
+
+    /// A history stamp (`%Y-%m-%dT%H:%M:%S%z`), nil when unreadable.
+    static func date(_ stamp: String) -> Date? { parser.date(from: stamp) }
+
+    private static func format(_ when: Date, _ pattern: String, _ calendar: Calendar) -> String {
         let out = DateFormatter()
         out.locale = Locale(identifier: "en_US_POSIX")
         out.timeZone = calendar.timeZone
-        out.dateFormat = "HH:mm"
-        let clock = out.string(from: when)
-        if calendar.isDate(when, inSameDayAs: now) { return "Today " + clock }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(when, inSameDayAs: yesterday) {
-            return "Yesterday " + clock
-        }
-        out.dateFormat = age < 7 * 86400 ? "EEE HH:mm" : "dd MMM HH:mm"
+        out.dateFormat = pattern
         return out.string(from: when)
     }
+
+    /// The relative label under 6 h: `units` gives (under 1 min, minutes, hours).
+    private static func relative(_ age: TimeInterval, _ units: (now: String, min: String, h: String)) -> String? {
+        if age < 60 { return units.now }
+        if age < 3600 { return "\(Int(age / 60)) \(units.min)" }
+        if age < 6 * 3600 { return "\(Int(age / 3600)) \(units.h)" }
+        return nil
+    }
+
+    /// 0 today (or in the future), 1 yesterday, else more.
+    private static func daysAgo(_ when: Date, _ now: Date, _ calendar: Calendar) -> Int {
+        if when >= now || calendar.isDate(when, inSameDayAs: now) { return 0 }
+        if let y = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(when, inSameDayAs: y) { return 1 }
+        return 2
+    }
+
+    /// A list row's time: "now" under 1 min, "N min" under 60 min, "N h" under
+    /// 6 h, then "HH:mm". An unparsable stamp reads "".
+    static func shortTime(_ stamp: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let when = date(stamp) else { return "" }
+        return relative(now.timeIntervalSince(when), ("now", "min", "h")) ?? format(when, "HH:mm", calendar)
+    }
+
+    /// The right pane's time: "Just now", "N min ago", "N h ago" under 6 h
+    /// (also across midnight), then "Today, 09:14", "Yesterday, 18:40",
+    /// "Tue 8 Dec, 16:27". An unparsable stamp is returned as is.
+    static func longTime(_ stamp: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let when = date(stamp) else { return stamp }
+        if let r = relative(now.timeIntervalSince(when), ("Just now", "min ago", "h ago")) { return r }
+        let clock = format(when, "HH:mm", calendar)
+        switch daysAgo(when, now, calendar) {
+        case 0: return "Today, " + clock
+        case 1: return "Yesterday, " + clock
+        default: return format(when, "EEE d MMM", calendar) + ", " + clock
+        }
+    }
+
+    /// A list group's label: "Today", "Yesterday", then "Tuesday 8 December".
+    /// A stamp in the future counts as today; an unparsable stamp reads "".
+    static func dayLabel(_ stamp: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let when = date(stamp) else { return "" }
+        switch daysAgo(when, now, calendar) {
+        case 0: return "Today"
+        case 1: return "Yesterday"
+        default: return format(when, "EEEE d MMMM", calendar)
+        }
+    }
+
+    // MARK: Text summaries
+
+    /// A list row's text: the first non-empty line, trimmed, cut at `limit` characters.
+    static func firstLine(_ text: String, limit: Int = 200) -> String {
+        for line in text.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if !t.isEmpty { return String(t.prefix(limit)) }
+        }
+        return ""
+    }
+
+    /// Words as xhisper.sh counts them for stats.jsonl: whitespace-separated
+    /// tokens other than a lone "-", "*" or "•" (list markers). The separators
+    /// are awk's (space, tab, newline), so both counts agree.
+    static func wordCount(_ text: String) -> Int {
+        text.components(separatedBy: CharacterSet(charactersIn: " \t\n"))
+            .filter { !$0.isEmpty && $0 != "-" && $0 != "*" && $0 != "\u{2022}" }.count
+    }
+
+    /// "1 word", "N words".
+    static func wordsLabel(_ n: Int) -> String { n == 1 ? "1 word" : "\(n) words" }
 
     /// One display line of an entry: `bullet` is "•" or "N." when the line is a list item.
     struct DisplayLine: Equatable {

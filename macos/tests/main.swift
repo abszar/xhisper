@@ -63,30 +63,64 @@ try? FileManager.default.removeItem(atPath: wav)
 // --- HistoryStore ---
 var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
 let noon = ISO8601DateFormatter().date(from: "2026-10-12T18:00:00Z")!
-// noon = Monday 2026-10-12 18:00 UTC. Time labels (design A9 section 8, "Times").
-func label(_ stamp: String) -> String { HistoryStore.describe(stamp, now: noon, calendar: utc) }
+// noon = Monday 2026-10-12 18:00 UTC. Long time, the right pane's meta line (spec "History tab").
+func label(_ stamp: String) -> String { HistoryStore.longTime(stamp, now: noon, calendar: utc) }
 check(label("2026-10-12T17:59:30+0000") == "Just now", "30 s ago is Just now")
 check(label("2026-10-12T17:59:01+0000") == "Just now", "59 s ago is Just now")
 check(label("2026-10-12T17:59:00+0000") == "1 min ago", "60 s ago is 1 min ago")
+check(label("2026-10-12T17:48:00+0000") == "12 min ago", "12 min ago")
 check(label("2026-10-12T17:01:00+0000") == "59 min ago", "59 min ago")
 check(label("2026-10-12T17:00:00+0000") == "1 h ago", "60 min ago is 1 h ago")
 check(label("2026-10-12T12:01:00+0000") == "5 h ago", "5 h 59 min ago is 5 h ago")
-check(label("2026-10-12T12:00:00+0000") == "Today 12:00", "6 h ago, same day, is Today")
-check(label("2026-10-12T00:05:00+0000") == "Today 00:05", "earlier today")
-check(label("2026-10-11T23:59:00+0000") == "Yesterday 23:59", "previous day is Yesterday")
-check(label("2026-10-11T09:00:00+0000") == "Yesterday 09:00", "yesterday label")
-check(label("2026-10-10T09:00:00+0000") == "Sat 09:00", "2 days ago is a weekday")
-check(label("2026-10-06T18:00:00+0000") == "Tue 18:00", "6 days ago is a weekday")
-check(label("2026-10-05T18:01:00+0000") == "Mon 18:01", "just under 7 days is a weekday")
-check(label("2026-10-05T18:00:00+0000") == "05 Oct 18:00", "7 days ago is a date")
-check(label("2026-10-01T08:05:00+0000") == "01 Oct 08:05", "older label")
-check(label("2025-12-24T09:30:00+0000") == "24 Dec 09:30", "much older label")
+check(label("2026-10-12T12:00:00+0000") == "Today, 12:00", "6 h ago, same day, is Today")
+check(label("2026-10-12T00:05:00+0000") == "Today, 00:05", "earlier today")
+check(label("2026-10-11T23:59:00+0000") == "Yesterday, 23:59", "previous day is Yesterday")
+check(label("2026-10-11T09:00:00+0000") == "Yesterday, 09:00", "yesterday label")
+check(label("2026-10-10T09:00:00+0000") == "Sat 10 Oct, 09:00", "2 days ago: weekday and date")
+check(label("2026-10-05T18:00:00+0000") == "Mon 5 Oct, 18:00", "7 days ago: weekday and date, day without a zero")
+check(label("2025-12-24T09:30:00+0000") == "Wed 24 Dec, 09:30", "much older label")
 check(label("2026-10-12T18:00:30+0000") == "Just now", "stamp slightly in the future is Just now")
 check(label("2026-11-01T09:00:00+0000") == "Just now", "stamp far in the future is Just now")
 check(label("garbage") == "garbage", "bad stamp shown as is")
 check(label("") == "", "empty stamp shown as is")
 // Midnight crossing: 1 h ago but on the previous day stays "1 h ago" (relative rules win under 6 h).
-check(HistoryStore.describe("2026-10-11T23:30:00+0000", now: ISO8601DateFormatter().date(from: "2026-10-12T00:30:00Z")!, calendar: utc) == "1 h ago", "relative wins across midnight")
+check(HistoryStore.longTime("2026-10-11T23:30:00+0000", now: ISO8601DateFormatter().date(from: "2026-10-12T00:30:00Z")!, calendar: utc) == "1 h ago", "relative wins across midnight")
+// Short time (list rows) and day labels (list groups).
+func short(_ s: String) -> String { HistoryStore.shortTime(s, now: noon, calendar: utc) }
+func day(_ s: String) -> String { HistoryStore.dayLabel(s, now: noon, calendar: utc) }
+check(short("2026-10-12T17:59:30+0000") == "now" && short("2026-10-12T17:48:00+0000") == "12 min", "short: now, minutes")
+check(short("2026-10-12T17:00:00+0000") == "1 h" && short("2026-10-12T12:01:00+0000") == "5 h", "short: hours under 6")
+check(short("2026-10-12T12:00:00+0000") == "12:00" && short("2026-10-11T09:00:00+0000") == "09:00", "short: clock after 6 h")
+check(short("2026-11-01T09:00:00+0000") == "now" && short("garbage") == "", "short: future is now, bad stamp empty")
+check(day("2026-10-12T00:05:00+0000") == "Today" && day("2026-10-11T23:59:00+0000") == "Yesterday", "day: today, yesterday")
+check(day("2026-10-10T09:00:00+0000") == "Saturday 10 October" && day("2026-11-01T09:00:00+0000") == "Today" && day("garbage") == "", "day: date, future, bad stamp")
+check(HistoryStore.date("2026-10-12T18:00:00+0000") == noon && HistoryStore.date("garbage") == nil, "stamp parse")
+
+// First line, words (left pane rows, meta line).
+check(HistoryStore.firstLine("\n\n  hello world \nsecond") == "hello world", "first non-empty line, trimmed")
+check(HistoryStore.firstLine(String(repeating: "a", count: 5000)).count == 200 && HistoryStore.firstLine("") == "", "first line capped at 200")
+check(HistoryStore.wordCount("Three things:\n\u{2022} reply to Karim\n- book the train") == 8, "words: list markers aside")
+check(HistoryStore.wordCount("السلام عليكم، هل") == 3 && HistoryStore.wordCount("") == 0, "words: Arabic, empty")
+check(HistoryStore.wordsLabel(1) == "1 word" && HistoryStore.wordsLabel(31) == "31 words", "words label")
+
+// --- Config (xhisperrc, parsed like xhisper.sh) ---
+let rc = "# history-size : 5\nhistory-size : 50 # mine\ntyping-wpm : \"60\"\nstats : false\nhistory-size : 30\nbroken line\n"
+check(Config.int("history-size", default: 20, in: rc) == 30, "config: last match wins, commented line skipped")
+check(Config.value("history-size", in: "history-size : 50 # mine") == "50" && Config.value("language", in: "language : \"\"") == "", "config: trailing comment dropped, empty quoted value")
+check(Config.int("typing-wpm", default: 40, in: rc) == 60, "config: quoted value")
+check(Config.int("max-recording-seconds", default: 300, in: rc) == 300, "config: absent key")
+check(Config.int("typing-wpm", default: 40, in: "typing-wpm : fast") == 40, "config: not a number")
+check(Config.bool("stats", default: true, in: rc) == false && Config.bool("stats", default: true, in: "") == true, "config: bool")
+check(Config.path(env: ["XDG_CONFIG_HOME": "/c"]) == "/c/xhisper/xhisperrc", "config path")
+check(Config.path(env: ["XDG_CONFIG_HOME": ""]).hasSuffix("/.config/xhisper/xhisperrc"), "config path: empty XDG_CONFIG_HOME is unset")
+check(Config.value("start-sound", in: "start-sound : \"/a b/c #1.aiff\" # x") == "/a b/c #1.aiff" && Config.value("x", in: "x : a#b") == "a#b",
+      "config: quoted # kept, # without a space before it kept")
+check(Config.value("stt-url", in: "  stt-url  :  https://h:8080/v1  ") == "https://h:8080/v1", "config: key and value trimmed, colons in the value kept")
+check(Config.int("typing-wpm", default: 40, in: "typing-wpm :") == 40, "config: empty value")
+// stats: on when absent, empty or true, off for anything else (xhisper.sh, xhisper-learn).
+check(Config.enabled("stats", in: "") && Config.enabled("stats", in: "stats :") && Config.enabled("stats", in: "stats : true")
+      && !Config.enabled("stats", in: "stats : false") && !Config.enabled("stats", in: "stats : yes"), "config: stats switch rule")
+check(Config.load("/nonexistent/xhisperrc") == "", "config: unreadable file is empty")
 
 // List display lines (design A9 section 8, "Lists").
 func lines(_ t: String) -> [String] { HistoryStore.displayLines(t).map { ($0.bullet ?? "~") + "|" + $0.text } }
@@ -215,12 +249,18 @@ check(monotonic, "out curve never goes backwards")
 // --- HistoryLayout (window size, position, edge resize) ---
 let screenVisible = CGRect(x: 0, y: 80, width: 1512, height: 862)  // above a Dock
 let opened = HistoryLayout.frame(size: HistoryLayout.defaultSize, visible: screenVisible)
-check(opened == CGRect(x: 536, y: 135, width: 440, height: 520), "opens centred, bottom 55 above the Dock")
-check(HistoryLayout.clamp(CGSize(width: 100, height: 100), visible: screenVisible) == HistoryLayout.minSize, "min size 360x260")
-check(HistoryLayout.clamp(CGSize(width: 440, height: 2000), visible: screenVisible).height == 742, "max height = visible - 120")
+check(opened == CGRect(x: 396, y: 135, width: 720, height: 500), "opens centred, bottom 55 above the Dock")
+check(HistoryLayout.clamp(CGSize(width: 100, height: 100), visible: screenVisible) == HistoryLayout.minSize, "min size 600x360")
+check(HistoryLayout.clamp(CGSize(width: 720, height: 2000), visible: screenVisible).height == 742, "max height = visible - 120")
 let small = CGRect(x: 0, y: 0, width: 800, height: 400)
-let tall = HistoryLayout.frame(size: CGSize(width: 440, height: 520), visible: small)
-check(tall.height == 280 && tall.maxY <= small.maxY - 12 && tall.minY >= 12, "small screen: clamped 12 inside")
+let tall = HistoryLayout.frame(size: HistoryLayout.defaultSize, visible: small)
+check(tall.height == 360 && tall.minY == 28, "small screen: the minimum wins, top kept 12 inside")
+check(HistoryLayout.defaultSize == CGSize(width: 720, height: 500) && HistoryLayout.minSize == CGSize(width: 600, height: 360), "window sizes")
+check(HistoryLayout.restoredSize(nil) == HistoryLayout.defaultSize && HistoryLayout.restoredSize(CGSize(width: 440, height: 520)) == HistoryLayout.defaultSize, "old 440 x 520 opens at the default")
+check(HistoryLayout.restoredSize(CGSize(width: 900, height: 340)) == HistoryLayout.defaultSize && HistoryLayout.restoredSize(CGSize(width: 600, height: 360)) == CGSize(width: 600, height: 360), "too low resets, the minimum is kept")
+check(HistoryLayout.restoredSize(CGSize(width: 980, height: 640)) == CGSize(width: 980, height: 640), "a larger saved size is kept")
+check(PaneLayout.listWidth == 274 && PaneLayout.rowHeight == 34 && PaneLayout.rowFill(selected: true, hovered: true) == 0.09 && PaneLayout.rowFill(selected: false, hovered: true) == 0.04, "pane numbers")
+check(PaneLayout.rowFill(selected: true, hovered: false) == 0.09 && PaneLayout.rowFill(selected: false, hovered: false) == 0, "row fill: selected, at rest")
 let offset = CGRect(x: -1920, y: 0, width: 1920, height: 1055)
 check(HistoryLayout.frame(size: HistoryLayout.defaultSize, visible: offset).midX == -960, "second screen left of the main one")
 let win = CGSize(width: 440, height: 520)
@@ -235,10 +275,10 @@ check(HistoryLayout.edges(at: CGPoint(x: 425, y: 2), in: win) == [.right, .botto
 check(HistoryLayout.edges(at: CGPoint(x: 2, y: 20), in: win) == .left, "past 19 along the edge: plain left")
 check(HistoryLayout.edges(at: CGPoint(x: 25, y: 518), in: win) == .top, "past 19 along the top: plain top")
 check(HistoryLayout.edges(at: CGPoint(x: 15, y: 15), in: win) == [], "inside the L (6 deep) is content")
-let start = CGRect(x: 536, y: 135, width: 440, height: 520)
-check(HistoryLayout.resize(start, edges: .right, dx: 30, dy: 99, visible: screenVisible) == CGRect(x: 536, y: 135, width: 470, height: 520), "right edge widens, height kept")
-check(HistoryLayout.resize(start, edges: .left, dx: 200, dy: 0, visible: screenVisible) == CGRect(x: 616, y: 135, width: 360, height: 520), "left edge stops at min, right edge fixed")
-check(HistoryLayout.resize(start, edges: .bottom, dx: 0, dy: -50, visible: screenVisible) == CGRect(x: 536, y: 85, width: 440, height: 570), "bottom edge grows down, top fixed")
+let start = CGRect(x: 396, y: 135, width: 720, height: 500)
+check(HistoryLayout.resize(start, edges: .right, dx: 30, dy: 99, visible: screenVisible) == CGRect(x: 396, y: 135, width: 750, height: 500), "right edge widens, height kept")
+check(HistoryLayout.resize(start, edges: .left, dx: 200, dy: 0, visible: screenVisible) == CGRect(x: 516, y: 135, width: 600, height: 500), "left edge stops at min, right edge fixed")
+check(HistoryLayout.resize(start, edges: .bottom, dx: 0, dy: -50, visible: screenVisible) == CGRect(x: 396, y: 85, width: 720, height: 550), "bottom edge grows down, top fixed")
 check(HistoryLayout.resize(start, edges: .top, dx: 0, dy: 1000, visible: screenVisible).height == 742, "top edge stops at max height")
 
 // --- History rows (design A9 §2, §4, §8) ---
@@ -283,7 +323,34 @@ check(HistoryLayout.arrival(shown: [eb, ea], file: [ea, eb]) == .rebuild, "arriv
 check(HistoryLayout.targetAfterArrival(0, inserted: 2, keep: 5) == 0, "target on the newest follows the new newest")
 check(HistoryLayout.targetAfterArrival(3, inserted: 2, keep: 5) == 5, "moved target stays on its entry")
 check(HistoryLayout.targetAfterArrival(4, inserted: 1, keep: 4) == 0, "moved target dropped: back to the newest")
+check(HistoryLayout.targetAfterArrival(0, inserted: 1, keep: 5, pinned: true) == 1, "edit just closed on the newest: the target stays on it")
+check(HistoryLayout.targetAfterArrival(4, inserted: 1, keep: 4, pinned: true) == 0, "pinned but trimmed away: the newest")
 check(HistoryLayout.newChipLabel(1) == "1 new" && HistoryLayout.newChipLabel(3) == "3 new", "new chip label")
+// Two panes: list items, selection after a rebuild, footer (spec "History tab").
+func e(_ t: String, _ x: String) -> HistoryEntry { HistoryEntry(time: t, text: x) }
+let listed = [e("2026-10-12T17:59:00+0000", "a"), e("2026-10-12T09:00:00+0000", "b"), e("garbage", "c"),
+              e("2026-10-11T23:59:00+0000", "d"), e("2026-10-10T09:00:00+0000", "e")]
+check(HistoryLayout.listItems(listed, now: noon, calendar: utc) == [.day("Today"), .entry(0), .entry(1), .entry(2), .day("Yesterday"), .entry(3), .day("Saturday 10 October"), .entry(4)], "list: day groups, unreadable stamp joins the group above")
+check(HistoryLayout.listItems([], now: noon, calendar: utc).isEmpty, "list: empty")
+check(HistoryLayout.listItems([e("garbage", "x"), listed[0]], now: noon, calendar: utc) == [.entry(0), .day("Today"), .entry(1)], "list: an unreadable first stamp has no group to join")
+check(HistoryLayout.listItems([e("2026-11-01T09:00:00+0000", "f"), listed[0]], now: noon, calendar: utc) == [.day("Today"), .entry(0), .entry(1)], "list: a future stamp groups with today")
+check(HistoryLayout.selectionAfterRebuild(selected: listed[3], wasIndex: 3, file: [e("new", "n")] + listed) == 4, "selection follows its entry")
+check(HistoryLayout.selectionAfterRebuild(selected: listed[0], wasIndex: 0, file: [e("new", "n")] + listed) == 0, "selection on the newest goes to the new newest")
+check(HistoryLayout.selectionAfterRebuild(selected: listed[4], wasIndex: 4, file: Array(listed.prefix(2))) == 0, "trimmed entry: newest")
+check(HistoryLayout.selectionAfterRebuild(selected: nil, wasIndex: 0, file: []) == 0, "empty file")
+// B2: an edit just closed on the entry (arrival held during it): the selection stays on the edited entry.
+check(HistoryLayout.selectionAfterRebuild(selected: listed[0], wasIndex: 0, file: [e("new", "n")] + listed, pinned: true) == 1, "pinned: the edited newest stays selected")
+let savedEdit = listed[0].with(text: "a, edited")
+check(HistoryLayout.selectionAfterRebuild(selected: savedEdit, wasIndex: 0, file: [e("new", "n"), savedEdit] + listed.dropFirst(), pinned: true) == 1,
+      "pinned: found by its saved text")
+check(HistoryLayout.selectionAfterRebuild(selected: listed[2], wasIndex: 2, file: [e("new", "n")], pinned: true) == 0, "pinned but gone: newest")
+check(HistoryLayout.keptLabel(count: 8, size: 20) == "8 of 20 kept" && HistoryLayout.keptLabel(count: 25, size: 20) == "25 kept" && HistoryLayout.keptLabel(count: 5, size: 0) == "History is off", "footer right text")
+check(HistoryLayout.keptLabel(count: 20, size: 20) == "20 of 20 kept", "footer: full history")
+func hints(_ h: [(key: String, label: String)]) -> [String] { h.map { $0.key + " " + $0.label } }
+check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: true)) == ["↑↓ Move", "↩ Paste", "esc Close"], "footer: history")
+check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: false)) == ["↑↓ Move", "↩ Copy", "esc Close"], "footer: no paste target")
+check(hints(HistoryLayout.footerHints(editing: true, empty: false, pasteTarget: true)) == ["↩ Save", "⇧↩ New line", "esc Cancel"], "footer: editing")
+check(hints(HistoryLayout.footerHints(editing: false, empty: true, pasteTarget: true)) == ["esc Close"], "footer: empty")
 check(HistoryLayout.toastHold(.saved) == 1.8 && HistoryLayout.toastHold(.learned) == 3.5
       && HistoryLayout.toastHold(.failed) == 6 && HistoryLayout.toastHold(.unlearned) == 1.8, "toast holds")
 let hlText = "Kubernetes and kubernetes, Kubernetes-ready; notKubernetes Kubernetes2 Kubernetes."

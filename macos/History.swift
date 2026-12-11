@@ -275,7 +275,7 @@ final class HistoryRowView: NSView {
 
     /// "2 min ago", or "2 min ago · Editing" while the editor is open (A3).
     func refreshTime() {
-        time.stringValue = HistoryStore.describe(entry.time) + (editing ? " \u{00B7} Editing" : "")
+        time.stringValue = HistoryStore.longTime(entry.time) + (editing ? " \u{00B7} Editing" : "")
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -1509,7 +1509,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func savedSize() -> NSSize {
         let s = NSSizeFromString(UserDefaults.standard.string(forKey: sizeKey) ?? "")
-        return s.width > 0 && s.height > 0 ? s : HistoryLayout.defaultSize
+        return HistoryLayout.restoredSize(s.width > 0 && s.height > 0 ? s : nil)
     }
 
     /// Only the size is kept: the position is recomputed on every open.

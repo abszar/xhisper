@@ -47,8 +47,15 @@ struct Curve {
 }
 
 enum HistoryLayout {
-    static let defaultSize = CGSize(width: 440, height: 520)
-    static let minSize = CGSize(width: 360, height: 260)
+    static let defaultSize = CGSize(width: 720, height: 500)
+    static let minSize = CGSize(width: 600, height: 360)
+
+    /// The size to open at from the saved one: none, or one narrower or lower
+    /// than the minimum (the one-pane window's 440 x 520), opens at the default.
+    static func restoredSize(_ saved: CGSize?) -> CGSize {
+        guard let s = saved, s.width >= minSize.width, s.height >= minSize.height else { return defaultSize }
+        return s
+    }
     /// Bottom edge above the Dock, the same as the pill's.
     static let bottomGap: CGFloat = 55
     static let screenMargin: CGFloat = 12
@@ -190,12 +197,63 @@ enum HistoryLayout {
     /// The Enter target after `inserted` rows land on top (keeping `keep` old
     /// rows): it stays on its entry when the user had moved it off the newest
     /// and the entry is still shown, else it goes to the (new) newest.
-    static func targetAfterArrival(_ target: Int, inserted: Int, keep: Int) -> Int {
-        target > 0 && target < keep ? target + inserted : 0
+    /// `pinned`: an edit just closed on the target (the arrival was held
+    /// during it), so it stays on that entry even on the newest (spec,
+    /// "Arrival during an edit").
+    static func targetAfterArrival(_ target: Int, inserted: Int, keep: Int, pinned: Bool = false) -> Int {
+        (target > 0 || pinned) && target < keep ? target + inserted : 0
     }
 
     /// The "N new" chip's label.
     static func newChipLabel(_ count: Int) -> String { "\(count) new" }
+
+    // MARK: Two panes (spec 2026-12-11, "History tab")
+
+    /// One line of the left list: a day label or an entry (its index in the entries).
+    enum ListItem: Equatable { case day(String), entry(Int) }
+
+    /// Entries (newest first) with a day label wherever the day differs from
+    /// the row above. A row whose stamp cannot be read joins the group above
+    /// (the first row then has no label); a future stamp counts as today.
+    static func listItems(_ entries: [HistoryEntry], now: Date, calendar: Calendar = .current) -> [ListItem] {
+        var items: [ListItem] = []
+        var current: String?
+        for (i, entry) in entries.enumerated() {
+            let label = HistoryStore.dayLabel(entry.time, now: now, calendar: calendar)
+            if !label.isEmpty, label != current {
+                items.append(.day(label))
+                current = label
+            }
+            items.append(.entry(i))
+        }
+        return items
+    }
+
+    /// The selected index after the list is rebuilt from `file` (newest first).
+    /// On the newest it goes to the new newest; moved to an older entry it
+    /// stays on that entry; an entry no longer in the file falls back to the
+    /// newest. `pinned`: an edit just closed on `selected` (the window's
+    /// finishEdit passes true): the entry, which carries its saved text and
+    /// app, keeps the selection wherever it now is, the newest included
+    /// (spec, "Arrival during an edit": the selection stays on the edited entry).
+    static func selectionAfterRebuild(selected: HistoryEntry?, wasIndex: Int, file: [HistoryEntry], pinned: Bool = false) -> Int {
+        guard let s = selected, !file.isEmpty, wasIndex > 0 || pinned else { return 0 }
+        return file.firstIndex(of: s) ?? 0
+    }
+
+    /// The footer's right text: "N of {history-size} kept", "N kept" past the
+    /// size, "History is off" at history-size 0.
+    static func keptLabel(count: Int, size: Int) -> String {
+        if size <= 0 { return "History is off" }
+        return count > size ? "\(count) kept" : "\(count) of \(size) kept"
+    }
+
+    /// The footer's key hints on the History tab.
+    static func footerHints(editing: Bool, empty: Bool, pasteTarget: Bool) -> [(key: String, label: String)] {
+        if editing { return [("↩", "Save"), ("⇧↩", "New line"), ("esc", "Cancel")] }
+        if empty { return [("esc", "Close")] }
+        return [("↑↓", "Move"), ("↩", pasteTarget ? "Paste" : "Copy"), ("esc", "Close")]
+    }
 
     /// Toast holds in seconds (A9 §7): Saved 1.8, Learned 3.5 (paused while
     /// hovered), Could not save 6 (or until the next action), Unlearned 1.8.
@@ -250,6 +308,22 @@ enum HistoryLayout {
             r.origin.y = start.maxY - r.height
         }
         return r
+    }
+}
+
+/// The two panes' numbers (spec 2026-12-11, "History tab"), in points.
+enum PaneLayout {
+    /// Left list: 274 wide, 8 padding; rows 34 high, radius 9, columns
+    /// icon 18 / text / time with 9 between.
+    static let listWidth: CGFloat = 274, listPadding: CGFloat = 8, rowHeight: CGFloat = 34, rowRadius: CGFloat = 9
+    static let rowIcon: CGFloat = 18, rowGap: CGFloat = 9
+    /// Right pane: padding 16 20 14, text 14 on a 22.4 line, capsules 26 high.
+    static let detailPadding = (top: CGFloat(16), side: CGFloat(20), bottom: CGFloat(14))
+    static let detailFont: CGFloat = 14, detailLineHeight: CGFloat = 22.4, actionHeight: CGFloat = 26
+
+    /// A list row's background (white alpha): selected 0.09, hovered 0.04.
+    static func rowFill(selected: Bool, hovered: Bool) -> CGFloat {
+        selected ? 0.09 : hovered ? 0.04 : 0
     }
 }
 
