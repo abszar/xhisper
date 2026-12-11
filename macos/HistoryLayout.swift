@@ -267,6 +267,14 @@ enum HistoryLayout {
         return [("↑↓", "Move"), ("↩", pasteTarget ? "Paste" : "Copy"), ("esc", "Close")]
     }
 
+    /// Whether the right pane rebuilds its action buttons: the first time, for
+    /// another paste app, or when another entry shows while a Copied morph
+    /// runs (the check belongs to the entry that was copied). The same entry
+    /// (a time refresh, an arrival that keeps the selection) keeps its morph.
+    static func rebuildActions(empty: Bool, pasteChanged: Bool, entryChanged: Bool, copiedShowing: Bool) -> Bool {
+        empty || pasteChanged || (entryChanged && copiedShowing)
+    }
+
     /// Text commands the editor swallows: no tab character goes into a
     /// dictation, from Tab, ⇧Tab or ⌥Tab (spec: Tab types nothing in the editor).
     static let editorIgnoredCommands: Set<String> = ["insertTab:", "insertBacktab:", "insertTabIgnoringFieldEditor:"]

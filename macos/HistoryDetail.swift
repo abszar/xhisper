@@ -159,7 +159,8 @@ final class HistoryDetailView: NSView {
     /// top of its text. `pasteAppName` nil: no paste target, Copy is the primary.
     func show(_ entry: HistoryEntry?, pasteAppName: String?, now: Date) {
         self.now = now
-        if actions.arrangedSubviews.isEmpty || pasteAppName != pasteName {
+        if HistoryLayout.rebuildActions(empty: actions.arrangedSubviews.isEmpty, pasteChanged: pasteAppName != pasteName,
+                                        entryChanged: entry != self.entry, copiedShowing: copyButton?.inert == true) {
             pasteName = pasteAppName
             setViewActions()
         }

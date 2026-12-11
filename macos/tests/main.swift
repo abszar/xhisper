@@ -362,6 +362,12 @@ check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget:
 check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: false)) == ["↑↓ Move", "↩ Copy", "esc Close"], "footer: no paste target")
 check(hints(HistoryLayout.footerHints(editing: true, empty: false, pasteTarget: true)) == ["↩ Save", "⇧↩ New line", "esc Cancel"], "footer: editing")
 check(hints(HistoryLayout.footerHints(editing: false, empty: true, pasteTarget: true)) == ["esc Close"], "footer: empty")
+// Right pane actions: rebuilt for a new paste app, or to drop a Copied morph when another entry shows.
+check(HistoryLayout.rebuildActions(empty: true, pasteChanged: false, entryChanged: false, copiedShowing: false), "actions: built the first time")
+check(HistoryLayout.rebuildActions(empty: false, pasteChanged: true, entryChanged: false, copiedShowing: false), "actions: paste app changed")
+check(HistoryLayout.rebuildActions(empty: false, pasteChanged: false, entryChanged: true, copiedShowing: true), "actions: Copied does not follow to another entry")
+check(!HistoryLayout.rebuildActions(empty: false, pasteChanged: false, entryChanged: false, copiedShowing: true), "actions: same entry keeps its Copied morph")
+check(!HistoryLayout.rebuildActions(empty: false, pasteChanged: false, entryChanged: true, copiedShowing: false), "actions: another entry, nothing running: buttons kept")
 // The editor types no tab, whichever way it is asked for (⌥Tab included).
 check(["insertTab:", "insertBacktab:", "insertTabIgnoringFieldEditor:"].allSatisfy(HistoryLayout.editorIgnoredCommands.contains)
       && !HistoryLayout.editorIgnoredCommands.contains("insertNewline:"), "editor: no tab character, newlines still handled")
