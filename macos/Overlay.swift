@@ -84,8 +84,8 @@ final class PillView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let cg = NSGraphicsContext.current?.cgContext else { return }
         cg.clear(bounds)
-        // The pill sits inside the shadow margin.
-        cg.translateBy(x: PillLayout.shadowMargin, y: PillLayout.shadowMargin)
+        // The pill sits inside the shadow margin, with the pocket's room above it.
+        cg.translateBy(x: PillLayout.shadowMargin, y: pill.topInset)
         pill.draw(cg)
     }
     // A backup for the event monitors: tracking areas reach a non-key window too.
@@ -101,7 +101,7 @@ final class PillView: NSView {
     override func mouseUp(with event: NSEvent) { pill.mouseUp() }
     private func pillPoint(_ event: NSEvent) -> CGPoint {
         let p = convert(event.locationInWindow, from: nil)
-        return CGPoint(x: p.x - PillLayout.shadowMargin, y: p.y - PillLayout.shadowMargin)
+        return CGPoint(x: p.x - PillLayout.shadowMargin, y: p.y - pill.topInset)
     }
 }
 
@@ -143,7 +143,22 @@ final class Pill {
     var lastFlagCheck = -Double.infinity
     var pointerInside = false
 
-    enum Phase { case shown, closing(PillMotion.Pose), launching(PillMotion.Pose) }
+    // The frontmost app: its icon in a pocket over the bars (pill-app-icon);
+    // pill-app-colors is read here, its bars come later.
+    let iconOn: Bool
+    let colorsOn: Bool
+    let topInset: CGFloat  // pill top below the view's top: the shadow, plus the pocket's room
+    var appID: String?
+    var icon: NSImage?
+    var oldIcon: NSImage?  // shown until the first half of a swap is over
+    var swapStart = -Double.infinity
+    var pocket = PillTween(0)  // the rise, in points
+    var lastAppLook = -Double.infinity
+    var iconCache: [String: NSImage?] = [:]
+
+    /// sinking: the pocket goes down before the exit; the pill is leaving but
+    /// still stands in its entry pose (phaseStart untouched).
+    enum Phase { case shown, sinking, closing(PillMotion.Pose), launching(PillMotion.Pose) }
     var phase = Phase.shown
     var phaseStart = 0.0
     var closeGeneration = 0
@@ -175,6 +190,9 @@ final class Pill {
         barAlpha = PillTween(Double(PillLayout.barAlpha(state)))
         coralMix = PillTween(state == "error" ? 1 : 0)
         chip = PillTween(chipFill.rest)
+        iconOn = !learned && PillPocket.enabled(env["XHISPER_PILL_APP_ICON"])
+        colorsOn = !learned && PillPocket.enabled(env["XHISPER_PILL_APP_COLORS"])
+        topInset = PillLayout.topInset(pocket: iconOn)
 
         let chipW = PillLayout.chipWidth(labelWidth: (chipText as NSString).size(withAttributes: [.font: chipFont]).width)
         if state == "learned" {
@@ -187,7 +205,7 @@ final class Pill {
         chipRect = PillLayout.chipRect(pillWidth: pillWidth, chipWidth: chipW)
         hitRect = PillLayout.hitRect(pillWidth: pillWidth, chip: chipRect)
         let m = PillLayout.shadowMargin
-        view = PillView(pill: self, frame: NSRect(x: 0, y: 0, width: pillWidth + 2 * m, height: PillLayout.height + 2 * m))
+        view = PillView(pill: self, frame: NSRect(x: 0, y: 0, width: pillWidth + 2 * m, height: PillLayout.height + m + topInset))
     }
 
     /// Put the panel on screen and start the clock: bottom centre of the
@@ -297,10 +315,84 @@ final class Pill {
             return
         }
         let t = now()
+        let rise = iconOn ? CGFloat(pocket.value(at: t)) : 0
+        let delay = PillMotion.exitDelay(rise: rise, reduceMotion: reduceMotion)
+        guard delay > 0 else {
+            // Hold the pocket where it is: one still waiting to rise must not
+            // come up while the pill leaves.
+            pocket = PillTween(Double(rise))
+            startExit()
+            return
+        }
+        // Sink the pocket first, then the usual exit.
+        phase = .sinking
+        panel?.ignoresMouseEvents = true
+        pocket = pocket.retarget(0, at: t, duration: delay, curve: .in)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.startExit() }
+    }
+
+    private func startExit() {
+        let t = now()
         phase = .closing(pose(at: t))
         phaseStart = t
         panel?.ignoresMouseEvents = true
         DispatchQueue.main.asyncAfter(deadline: .now() + PillMotion.exitSeconds) { Overlay.quit() }
+    }
+
+    // MARK: App
+
+    static let ownBundleID = Bundle.main.bundleIdentifier ?? "io.github.abszar.xhisper"
+
+    /// Look at the frontmost app: at once, then every appPollSeconds while the
+    /// dictation runs (a final state looks once).
+    func followApp(at t: Double) {
+        guard iconOn || colorsOn else { return }
+        if lastAppLook > -Double.infinity {
+            guard t - lastAppLook >= PillMotion.appPollSeconds, PillLayout.updatableStates.contains(state),
+                  !isLeaving else { return }
+        }
+        lastAppLook = t
+        let own = Pill.ownBundleID
+        if let next = PillPocket.nextApp(current: appID, front: AppIcon.frontmost(excluding: own)?.bundleID, own: own) {
+            setApp(next, at: t, animated: true)
+        }
+    }
+
+    /// Show `bundleID`'s icon: the first one rises with the entry, a later one
+    /// swaps (old icon dips, new grows), an app without one sinks the pocket.
+    /// Not animated (the snapshot): the pocket stands up at once.
+    func setApp(_ bundleID: String, at t: Double, animated: Bool) {
+        appID = bundleID
+        guard iconOn else { return }
+        let next = appIcon(bundleID)
+        let still = reduceMotion || !animated
+        let height = Double(PillLayout.pocketHeight)
+        guard let image = next else {
+            // Sink with the old icon still in it.
+            if icon != nil && pocket.to > 0 {
+                pocket = still ? PillTween(0) : pocket.retarget(0, at: t, duration: PillMotion.pocketSinkSeconds, curve: .in)
+            }
+            return
+        }
+        if icon == nil {
+            icon = image
+            pocket = still ? PillTween(height) : PillMotion.pocketRise(entryStart: phaseStart, now: t, reduceMotion: reduceMotion)
+        } else if pocket.to == 0 {
+            // Sunk for an app without icon: rise again from where it is.
+            icon = image
+            pocket = still ? PillTween(height) : pocket.retarget(height, at: t, duration: PillMotion.pocketRiseSeconds, curve: .out)
+        } else {
+            oldIcon = still ? nil : icon
+            icon = image
+            swapStart = still ? -Double.infinity : t
+        }
+    }
+
+    private func appIcon(_ bundleID: String) -> NSImage? {
+        if let cached = iconCache[bundleID] { return cached }
+        let image = AppIcon.image(bundleID: bundleID)
+        iconCache[bundleID] = image
+        return image
     }
 
     // MARK: Pointer
@@ -309,8 +401,7 @@ final class Pill {
     func pointerMoved() {
         guard let panel = panel else { return }
         let mouse = NSEvent.mouseLocation
-        let f = panel.frame, m = PillLayout.shadowMargin
-        let p = CGPoint(x: mouse.x - f.minX - m, y: f.maxY - m - mouse.y)
+        let p = PillLayout.pillPoint(screen: mouse, panelFrame: panel.frame, topInset: topInset)
         pointerInside = CGRect(x: 0, y: 0, width: pillWidth, height: PillLayout.height).contains(p)
         let inHit = showChip && !isLeaving && hitRect.contains(p)
         // While the button is held, keep the clicks: its mouseUp must come back here.
@@ -402,7 +493,7 @@ final class Pill {
     func pose(at t: Double) -> PillMotion.Pose {
         let elapsed = t - phaseStart
         switch phase {
-        case .shown: return PillMotion.entry(elapsed, reduceMotion: reduceMotion)
+        case .shown, .sinking: return PillMotion.entry(elapsed, reduceMotion: reduceMotion)
         case .closing(let from): return PillMotion.exit(elapsed, from: from, reduceMotion: reduceMotion)
         case .launching(let from): return PillMotion.launch(elapsed, from: from, reduceMotion: reduceMotion)
         }
@@ -422,6 +513,7 @@ final class Pill {
         let t = now()
         if state == "recording" && !isLeaving { sampleLevel() }
         checkHistoryFlag(at: t)
+        followApp(at: t)
         let p = pose(at: t)
         let m = PillLayout.shadowMargin
         panel.setFrameOrigin(NSPoint(x: origin.x - m, y: origin.y - m - p.offset))
@@ -476,17 +568,19 @@ final class Pill {
     func draw(_ cg: CGContext) {
         let t = now()
         let w = pillWidth, h = PillLayout.height, cy = h / 2
-        let body = capsule(CGRect(x: 0, y: 0, width: w, height: h))
-        shadow(cg, body, alpha: 0.32, blur: 18, y: 6)  // ambient
-        shadow(cg, body, alpha: 0.30, blur: 2, y: 1)   // contact
-        cg.addPath(body)
-        cg.setFillColor(surface.cgColor)
-        cg.fillPath()
-        // 1 pt inner edge: keeps the capsule readable over dark apps.
-        cg.addPath(capsule(CGRect(x: 0.5, y: 0.5, width: w - 1, height: h - 1)))
-        cg.setStrokeColor(edge.cgColor)
-        cg.setLineWidth(1)
-        cg.strokePath()
+        if iconOn { drawPocketBody(cg, t) } else {
+            let body = capsule(CGRect(x: 0, y: 0, width: w, height: h))
+            shadow(cg, body, alpha: 0.32, blur: 18, y: 6)  // ambient
+            shadow(cg, body, alpha: 0.30, blur: 2, y: 1)   // contact
+            cg.addPath(body)
+            cg.setFillColor(surface.cgColor)
+            cg.fillPath()
+            // 1 pt inner edge: keeps the capsule readable over dark apps.
+            cg.addPath(capsule(CGRect(x: 0.5, y: 0.5, width: w - 1, height: h - 1)))
+            cg.setStrokeColor(edge.cgColor)
+            cg.setLineWidth(1)
+            cg.strokePath()
+        }
 
         if learned { drawNotice(cg, cy: cy) } else { drawBars(cg, t, cy: cy); drawLabels(t, cy: cy) }
 
@@ -498,6 +592,42 @@ final class Pill {
             let size = (chipLabel as NSString).size(withAttributes: attrs)
             (chipLabel as NSString).draw(at: NSPoint(x: chipRect.midX - size.width / 2, y: cy - size.height / 2), withAttributes: attrs)
         }
+    }
+
+    /// The capsule grown into the pocket (fill, both shadows, 1 pt inner edge),
+    /// and the app's icon in it.
+    private func drawPocketBody(_ cg: CGContext, _ t: Double) {
+        let w = pillWidth, h = PillLayout.height
+        let rise = CGFloat(pocket.value(at: t))
+        let body = PillPocket.outline(rise: rise, width: w)
+        shadow(cg, body, alpha: 0.32, blur: 18, y: 6)  // ambient
+        shadow(cg, body, alpha: 0.30, blur: 2, y: 1)   // contact
+        cg.addPath(body)
+        cg.setFillColor(surface.cgColor)
+        cg.fillPath()
+        cg.setStrokeColor(edge.cgColor)
+        if rise < PillLayout.pocketMinRise {
+            cg.addPath(capsule(CGRect(x: 0.5, y: 0.5, width: w - 1, height: h - 1)))
+            cg.setLineWidth(1)
+            cg.strokePath()
+        } else {
+            // 2 wide, clipped to the outline: its inner half is the 1 pt edge.
+            cg.saveGState()
+            cg.addPath(body)
+            cg.clip()
+            cg.addPath(body)
+            cg.setLineWidth(2)
+            cg.strokePath()
+            cg.restoreGState()
+        }
+
+        let alpha = PillPocket.iconAlpha(rise: rise)
+        guard alpha > 0, let current = icon else { return }
+        let swap = PillMotion.iconSwap(elapsed: max(0, t - swapStart), reduceMotion: reduceMotion)
+        if !swap.old { oldIcon = nil }
+        let image = swap.old ? (oldIcon ?? current) : current
+        image.draw(in: PillPocket.iconRect(rise: rise, scale: swap.scale), from: .zero, operation: .sourceOver,
+                   fraction: alpha, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
     }
 
     private func drawBars(_ cg: CGContext, _ t: Double, cy: CGFloat) {
@@ -600,6 +730,11 @@ enum Overlay {
         let timeout = value("--timeout").flatMap { Int($0) } ?? 0
         let unlearn = (value("--unlearn") ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
 
+        // A check, not a pill: no hand-off, no kill, no pid file, no window.
+        if let file = value("--snapshot") {
+            return snapshot(state: state, label: value("--label"), unlearn: unlearn, app: value("--app"), to: file)
+        }
+
         // A later stage of a dictation goes to the pill already on screen (see
         // `inPlaceStates`). It is handed over in a file, then SIGUSR1; the pill
         // installs its handler before it registers its pid, so any pid found here
@@ -654,6 +789,29 @@ enum Overlay {
         pill = p
         p.show(timeoutMs: timeout)
         app.run()
+        return 0
+    }
+
+    /// `notify STATE --snapshot FILE [--app BUNDLE_ID]`: that pill drawn once
+    /// into a PNG at 2x, pocket fully up when the app has an icon. 1 when the
+    /// file cannot be written.
+    static func snapshot(state: String, label: String?, unlearn: [String], app: String?, to file: String) -> Int32 {
+        let p = Pill(state: state, label: label, unlearn: unlearn)
+        let t = now()
+        if let id = app ?? AppIcon.frontmost(excluding: Pill.ownBundleID)?.bundleID {
+            p.setApp(id, at: t, animated: false)
+        }
+        let size = p.view.bounds.size
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return 1 }
+        rep.size = size  // 2 pixels a point: AppKit draws it like a Retina window (shadows in points too)
+        p.view.cacheDisplay(in: p.view.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]),
+              (try? png.write(to: URL(fileURLWithPath: file))) != nil else {
+            FileHandle.standardError.write(Data("cannot write \(file)\n".utf8))
+            return 1
+        }
         return 0
     }
 

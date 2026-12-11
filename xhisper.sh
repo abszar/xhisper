@@ -220,6 +220,8 @@ learn_words="false"
 screen_context="false"
 smart_spacing="true"
 pause_media="true"
+pill_app_icon="true"
+pill_app_colors="true"
 stt_url="https://api.groq.com/openai/v1"
 stt_api_key=""
 stt_model=""
@@ -279,6 +281,8 @@ if [ -f "$CONFIG_FILE" ]; then
       screen-context) screen_context="$value" ;;
       smart-spacing) smart_spacing="$value" ;;
       pause-media) pause_media="$value" ;;
+      pill-app-icon) pill_app_icon="$value" ;;
+      pill-app-colors) pill_app_colors="$value" ;;
       stt-url) stt_url="$value" ;;
       stt-api-key) stt_api_key="$value" ;;
       stt-model) stt_model="$value" ;;
@@ -342,6 +346,8 @@ kill_tree() {
 stuck_after=$(( max_recording_seconds + stt_timeout + llm_timeout + 60 ))
 # Same bound for the overlay: past it, a pill on screen is a leak, not a status.
 export XHISPER_OVERLAY_MAX_SECONDS="$stuck_after"
+# App icon pocket and bar colours on the pill (macOS; the GTK pill ignores them).
+export XHISPER_PILL_APP_ICON="$pill_app_icon" XHISPER_PILL_APP_COLORS="$pill_app_colors"
 if [ -f "$PIDFILE" ]; then
   read -r OLD_PID OLD_START < "$PIDFILE" 2>/dev/null
   if [ -n "$OLD_PID" ] && instance_alive "$OLD_PID"; then
