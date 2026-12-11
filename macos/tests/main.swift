@@ -420,6 +420,38 @@ check(PillPocket.nextApp(current: nil, front: "com.google.Chrome", own: ownID) =
       && PillPocket.nextApp(current: "com.google.Chrome", front: "", own: ownID) == nil
       && PillPocket.nextApp(current: "com.google.Chrome", front: ownID, own: ownID) == nil, "follow the frontmost app; keep the last one when none or when it is Xhisper")
 
+// --- IconPalette (17 bar colours from an app icon; spec "Colour sampling") ---
+func iconBytes(_ f: (Int, Int) -> [UInt8]) -> [UInt8] { (0..<24).flatMap { y in (0..<34).flatMap { x in f(x, y) } } }
+let pxRed: [UInt8] = [255, 0, 0, 255], pxBlue: [UInt8] = [0, 0, 255, 255], pxGrey: [UInt8] = [128, 128, 128, 255], pxGreen: [UInt8] = [0, 255, 0, 255]
+let redBar = IconPalette.RGB(254, 119, 118), blueBar = IconPalette.RGB(148, 147, 252), seamA = IconPalette.RGB(222, 128, 158), seamB = IconPalette.RGB(170, 141, 224)
+check(IconPalette.sample(rgba: iconBytes { _, _ in pxRed }) == Array(repeating: redBar, count: 17), "pure red, lifted to luminance 0.6, 8 % ink: 254,119,118")
+check(IconPalette.sample(rgba: iconBytes { _, _ in pxGrey }) == nil, "grey icon: no palette (ink bars)")
+check(IconPalette.sample(rgba: iconBytes { _, _ in [255, 0, 0, 0] }) == nil && IconPalette.sample(rgba: iconBytes { _, _ in [255, 0, 0, 199] }) == nil, "pixels under alpha 200 are not seen")
+check(IconPalette.sample(rgba: iconBytes { _, _ in [255, 0, 0, 200] })?.first == redBar, "alpha 200 counts")
+check(IconPalette.sample(rgba: iconBytes { _, _ in [69, 0, 0, 255] }) == nil && IconPalette.sample(rgba: iconBytes { _, _ in [70, 0, 0, 255] }) != nil, "black icon: max channel under 70 is not vivid")
+check(IconPalette.sample(rgba: iconBytes { x, _ in x < 8 ? pxRed : pxGrey }) == nil, "4 coloured columns of 17: still ink")
+check(IconPalette.sample(rgba: iconBytes { x, _ in x < 10 ? pxRed : pxGrey }) == Array(repeating: redBar, count: 17), "5 coloured columns: the grey ones take the nearest colour")
+check(IconPalette.sample(rgba: iconBytes { _, y in y < 14 ? pxRed : pxGreen }) == Array(repeating: redBar, count: 17), "a column keeps its winning hue, not the average (Chrome)")
+check(IconPalette.sample(rgba: iconBytes { _, y in y < 10 ? pxRed : pxGreen })?.first == IconPalette.RGB(26, 253, 25), "green wins when it covers more")
+check(IconPalette.sample(rgba: iconBytes { x, y in x % 2 == 0 && y < 5 ? pxRed : pxGrey }) == nil
+      && IconPalette.sample(rgba: iconBytes { x, y in x % 2 == 0 && y < 6 ? pxRed : pxGrey })?.first == redBar, "a column counts over 12 % vivid (5 of 48 no, 6 of 48 yes)")
+let split = IconPalette.sample(rgba: iconBytes { x, _ in x < 16 ? pxRed : pxBlue }) ?? []
+check(split.count == 17 && Array(split.prefix(7)) == Array(repeating: redBar, count: 7) && split[7] == seamA && split[8] == seamB
+      && Array(split.suffix(8)) == Array(repeating: blueBar, count: 8), "left to right, 1-2-1 smoothing at the seam")
+let gapped = IconPalette.sample(rgba: iconBytes { x, _ in x < 6 ? pxRed : (x >= 28 ? pxBlue : pxGrey) }) ?? []
+check(gapped.count == 17 && gapped[7] == redBar && gapped[8] == seamA && gapped[9] == seamB && gapped[10] == blueBar, "grey columns take the nearest colour, the left one on a tie")
+check(IconPalette.sample(rgba: iconBytes { _, _ in [255, 200, 0, 255] })?.first == IconPalette.RGB(254, 203, 17), "a light colour is not lifted, only mixed 8 % with ink")
+let claudeBar = IconPalette.RGB(221, 138, 109)
+check(IconPalette.sample(rgba: iconBytes { _, _ in [217, 119, 87, 255] })?.first == claudeBar, "Claude's orange")
+check(IconPalette.sample(rgba: [255, 0, 0, 255]) == nil && IconPalette.sample(rgba: []) == nil, "wrong byte count: no palette, no crash")
+check(IconPalette.straight(premultiplied: [100, 50, 0, 200, 9, 9, 9, 0, 7, 8, 9, 255]) == [128, 64, 0, 200, 0, 0, 0, 0, 7, 8, 9, 255], "un-premultiply before sampling")
+check(IconPalette.barColor(from: claudeBar, to: claudeBar, progress: 1, paletteMix: 1, coralMix: 1) == IconPalette.coral
+      && IconPalette.barColor(from: IconPalette.ink, to: claudeBar, progress: 0.4, paletteMix: 0.7, coralMix: 1) == IconPalette.coral, "Failed is the exact coral whatever the app, even mid-switch")
+check(IconPalette.barColor(from: claudeBar, to: claudeBar, progress: 1, paletteMix: 0, coralMix: 0) == IconPalette.ink, "states without app colours: ink")
+check(IconPalette.barColor(from: IconPalette.ink, to: claudeBar, progress: 1, paletteMix: 1, coralMix: 0) == claudeBar
+      && IconPalette.barColor(from: IconPalette.RGB(0, 0, 0), to: IconPalette.RGB(100, 200, 50), progress: 0.5, paletteMix: 1, coralMix: 0) == IconPalette.RGB(50, 100, 25),
+      "app switch: each bar crossfades to its new colour")
+
 // --- MenuBarLogic ---
 check(menuBarState(pipelineLive: false, wavAge: 0.1) == .idle, "menu bar: no live run is idle")
 check(menuBarState(pipelineLive: true, wavAge: 0.2) == .recording, "menu bar: growing WAV is recording")
