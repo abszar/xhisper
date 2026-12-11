@@ -368,6 +368,58 @@ check(PillHandoff.accepted(PillHandoff.ack(state: "error", accepted: true), for:
 check(splitNotice("Learned: Kubernetes") == ("Learned", ["Kubernetes"]) && splitNotice("Learned: a, b").words == ["a", "b"]
       && splitNotice("Could not unlearn") == ("Could not unlearn", []), "learned notice: prefix and words")
 
+// --- Pill pocket (app icon over the bars; spec 2026-12-11) ---
+check(PillLayout.pocketCentreX == 74 && PillLayout.pocketHeight == 22 && PillLayout.pocketWidth == 36, "pocket 36 x 22, centred on the bars (x 74)")
+check(PillLayout.topInset(pocket: false) == 30 && PillLayout.topInset(pocket: true) == 52, "the panel grows 22 above, only for a pocket pill")
+let pocketUp = PillPocket.outline(rise: 22), upBox = pocketUp.boundingBoxOfPath
+check(near(Double(upBox.minX), 0) && near(Double(upBox.maxX), 310) && near(Double(upBox.minY), -22) && near(Double(upBox.maxY), 38), "outline: the capsule plus 22 above")
+check(pocketUp.contains(CGPoint(x: 74, y: -21)) && pocketUp.contains(CGPoint(x: 155, y: 19)) && !pocketUp.contains(CGPoint(x: 74, y: -23))
+      && !pocketUp.contains(CGPoint(x: 2, y: 2)), "pocket and capsule are one shape")
+check(!pocketUp.contains(CGPoint(x: 57, y: -21.5)) && pocketUp.contains(CGPoint(x: 60, y: -18)), "top corners radius 12")
+check(pocketUp.contains(CGPoint(x: 55, y: -1)) && !pocketUp.contains(CGPoint(x: 51, y: -5))
+      && pocketUp.contains(CGPoint(x: 93, y: -1)) && !pocketUp.contains(CGPoint(x: 97, y: -5)), "concave fillets radius 7 on both sides")
+let pocketHalf = PillPocket.outline(rise: 10)
+check(pocketHalf.contains(CGPoint(x: 74, y: -9)) && !pocketHalf.contains(CGPoint(x: 74, y: -11))
+      && !pocketHalf.contains(CGPoint(x: 56.5, y: -9.5)), "outline follows the rise, radii scale (5.5 and 3.2 at 10)")
+let pocketDown = PillPocket.outline(rise: 0.4)
+check(near(Double(pocketDown.boundingBoxOfPath.minY), 0) && !pocketDown.contains(CGPoint(x: 74, y: -0.2)), "under 0.5 it is the plain capsule")
+check(PillPocket.iconRect(rise: 22) == CGRect(x: 63, y: -20, width: 22, height: 22) && PillPocket.iconRect(rise: 0).minY == 2, "icon 22 x 22 on x 74, top at 2 - rise")
+let iconDip = PillPocket.iconRect(rise: 22, scale: 0.8)
+check(near(Double(iconDip.midX), 74) && near(Double(iconDip.midY), -9) && near(Double(iconDip.width), 17.6), "the icon scales about its centre")
+check(PillPocket.iconAlpha(rise: 22) == 1 && PillPocket.iconAlpha(rise: 14) == 0.5 && PillPocket.iconAlpha(rise: 6) == 0 && PillPocket.iconAlpha(rise: 3) == 0, "icon opacity (rise - 6) / 16")
+let tallPanel = CGRect(x: 100, y: 200, width: 370, height: 120)  // 310 x 38, margins 30, top inset 52
+check(PillLayout.pillPoint(screen: CGPoint(x: 130, y: 268), panelFrame: tallPanel, topInset: 52) == CGPoint(x: 0, y: 0), "pill top-left under the taller panel")
+check(PillLayout.pillPoint(screen: CGPoint(x: 130, y: 268), panelFrame: CGRect(x: 100, y: 200, width: 370, height: 98), topInset: 30) == CGPoint(x: 0, y: 0),
+      "no pocket: today's conversion, same place on screen")
+let onPocket = PillLayout.pillPoint(screen: CGPoint(x: 204, y: 278), panelFrame: tallPanel, topInset: 52)
+check(onPocket == CGPoint(x: 74, y: -10) && !CGRect(x: 0, y: 0, width: 310, height: 38).contains(onPocket)
+      && !PillLayout.hitRect(pillWidth: 310, chip: pillChip).contains(onPocket), "the pocket is outside the pill's rect and the chip's hit area")
+let rise = PillMotion.pocketRise(entryStart: 100, now: 100, reduceMotion: false)
+check(rise.value(at: 100) == 0 && rise.value(at: 100.25) == 0 && rise.value(at: 100.6) == 22 && rise.value(at: 100.41) > 11, "the pocket rises 0.26 s after the entry, 0.3 s ease-out")
+let lateRise = PillMotion.pocketRise(entryStart: 100, now: 103, reduceMotion: false)
+check(lateRise.value(at: 103) == 0 && lateRise.value(at: 103.31) == 22, "an icon that comes later rises from then")
+check(PillMotion.pocketRise(entryStart: 100, now: 100, reduceMotion: true).value(at: 100) == 22, "Reduce Motion: pocket up at once")
+check(PillMotion.exitDelay(rise: 22, reduceMotion: false) == 0.2 && PillMotion.exitDelay(rise: 9, reduceMotion: false) == 0.2
+      && PillMotion.exitDelay(rise: 0.3, reduceMotion: false) == 0 && PillMotion.exitDelay(rise: 22, reduceMotion: true) == 0, "the pocket sinks 0.2 s before the exit")
+let sink = rise.retarget(0, at: 100.35, duration: PillMotion.pocketSinkSeconds, curve: .in)
+check(sink.value(at: 100.35) == rise.value(at: 100.35) && sink.value(at: 100.56) == 0, "a done during the rise sinks from where the pocket is")
+let swapStart = PillMotion.iconSwap(elapsed: 0, reduceMotion: false), swapMid = PillMotion.iconSwap(elapsed: 0.12, reduceMotion: false)
+check(swapStart.scale == 1 && swapStart.old && swapMid.scale == 0.8 && !swapMid.old && PillMotion.iconSwap(elapsed: 0.3, reduceMotion: false) == (1, false),
+      "app switch: the old icon dips to 0.8 in 0.12 s, the new one grows back in 0.12 s")
+check(PillMotion.iconSwap(elapsed: 0, reduceMotion: true) == (1, false), "Reduce Motion: the icon just changes")
+check(PillPocket.enabled(nil) && PillPocket.enabled("") && PillPocket.enabled("true") && !PillPocket.enabled("false") && !PillPocket.enabled("0"),
+      "pill-app-icon / pill-app-colors: on unless set to something else than true")
+check(PillPocket.shows(state: "recording") && PillPocket.shows(state: "error") && PillPocket.shows(state: "cancelled") && !PillPocket.shows(state: "learned"),
+      "pocket on every dictation state, never on Learned")
+check(PillLayout.usesPalette("recording") && PillLayout.usesPalette("transcribing") && PillLayout.usesPalette("editing")
+      && !PillLayout.usesPalette("error") && !PillLayout.usesPalette("silent") && !PillLayout.usesPalette("cancelled"), "app colours only while recording, transcribing, editing")
+let ownID = "io.github.abszar.xhisper"
+check(PillPocket.nextApp(current: nil, front: "com.google.Chrome", own: ownID) == "com.google.Chrome"
+      && PillPocket.nextApp(current: "com.google.Chrome", front: "com.google.Chrome", own: ownID) == nil
+      && PillPocket.nextApp(current: "com.google.Chrome", front: nil, own: ownID) == nil
+      && PillPocket.nextApp(current: "com.google.Chrome", front: "", own: ownID) == nil
+      && PillPocket.nextApp(current: "com.google.Chrome", front: ownID, own: ownID) == nil, "follow the frontmost app; keep the last one when none or when it is Xhisper")
+
 // --- MenuBarLogic ---
 check(menuBarState(pipelineLive: false, wavAge: 0.1) == .idle, "menu bar: no live run is idle")
 check(menuBarState(pipelineLive: true, wavAge: 0.2) == .recording, "menu bar: growing WAV is recording")

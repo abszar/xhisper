@@ -101,6 +101,30 @@ enum PillLayout {
     static func accepts(from: String, to: String) -> Bool {
         updatableStates.contains(from) && followStates.contains(to)
     }
+
+    // Pocket: a tab grown over the bars that holds the frontmost app's icon
+    // (spec 2026-12-11). Radii scale with the rise until they reach their size.
+    static let pocketHeight: CGFloat = 22
+    static let pocketWidth: CGFloat = 36
+    static let pocketTopRadius: CGFloat = 12, pocketTopRatio: CGFloat = 0.55
+    static let pocketFillet: CGFloat = 7, pocketFilletRatio: CGFloat = 0.32
+    static let pocketMinRise: CGFloat = 0.5  // under this, the plain capsule
+    /// 74: centred on the bars.
+    static var pocketCentreX: CGFloat { padLeft + barBlockWidth / 2 }
+    static let iconSize: CGFloat = 22, iconTop: CGFloat = 2
+    static let iconFadeFrom: CGFloat = 6, iconFadeSpan: CGFloat = 16  // icon opacity (rise - 6) / 16
+
+    /// Room above the pill in its panel: the shadow margin, plus the pocket.
+    static func topInset(pocket: Bool) -> CGFloat { shadowMargin + (pocket ? pocketHeight : 0) }
+
+    /// Screen point (y up) to pill coordinates (y down) for a panel whose
+    /// pill sits topInset below its top edge.
+    static func pillPoint(screen: CGPoint, panelFrame: CGRect, topInset: CGFloat) -> CGPoint {
+        CGPoint(x: screen.x - panelFrame.minX - shadowMargin, y: panelFrame.maxY - topInset - screen.y)
+    }
+
+    /// States that take the frontmost app's colours.
+    static func usesPalette(_ state: String) -> Bool { updatableStates.contains(state) }
 }
 
 enum PillMotion {
@@ -175,6 +199,32 @@ enum PillMotion {
         case "cancelled": return PillLayout.minBar  // 4 x 4 at radius 2: a dot
         default: return nil
         }
+    }
+
+    // Pocket (spec 2026-12-11, "Motion").
+    static let pocketDelay = 0.26, pocketRiseSeconds = 0.3, pocketSinkSeconds = 0.2
+    static let iconSwapSeconds = 0.12, colorSeconds = 0.2, appPollSeconds = 0.5
+    static let iconSwapScale: CGFloat = 0.8
+
+    /// 0 -> 22, once the entry is nearly done, or from now for a late icon.
+    static func pocketRise(entryStart: Double, now: Double, reduceMotion: Bool) -> PillTween {
+        if reduceMotion { return PillTween(Double(PillLayout.pocketHeight)) }
+        return PillTween(from: 0, to: Double(PillLayout.pocketHeight), start: max(entryStart + pocketDelay, now),
+                         duration: pocketRiseSeconds, curve: .out)
+    }
+
+    /// How long the exit waits for the pocket to sink first.
+    static func exitDelay(rise: CGFloat, reduceMotion: Bool) -> Double {
+        reduceMotion || rise < PillLayout.pocketMinRise ? 0 : pocketSinkSeconds
+    }
+
+    /// App switch: the old icon dips to 0.8, then the new one grows back to 1.
+    static func iconSwap(elapsed: Double, reduceMotion: Bool) -> (scale: CGFloat, old: Bool) {
+        if reduceMotion || elapsed >= 2 * iconSwapSeconds { return (1, false) }
+        if elapsed < iconSwapSeconds {
+            return (1 - (1 - iconSwapScale) * CGFloat(Curve.std(elapsed / iconSwapSeconds)), true)
+        }
+        return (iconSwapScale + (1 - iconSwapScale) * CGFloat(Curve.std((elapsed - iconSwapSeconds) / iconSwapSeconds)), false)
     }
 }
 
