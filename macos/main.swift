@@ -11,6 +11,7 @@ import Foundation
 //   key      Return into the focused app (xhisper --send)
 //   menubar  the menu bar button (LaunchAgent)
 //   media    pause / resume the Now Playing app (pause-media)
+//   appicon  an app's name and pill bar colours, from its icon (check)
 
 // macOS otherwise quits the window/pill on its own (automatic termination).
 ProcessInfo.processInfo.disableAutomaticTermination("xhisper")
@@ -35,8 +36,9 @@ case "paste": exit(Paste.main(rest))
 case "key": exit(Paste.key(rest))
 case "menubar": exit(MenuBar.main(rest))
 case "media": exit(Media.main(rest))
+case "appicon": exit(AppIconCommand.main(rest))
 case "--version", "-V": print("Xhisper \(xhisperVersion)"); exit(0)
 default:
-    FileHandle.standardError.write(Data("usage: Xhisper hotkey|notify|history|ax|front|paste|key|menubar|media|--version\n".utf8))
+    FileHandle.standardError.write(Data("usage: Xhisper hotkey|notify|history|ax|front|paste|key|menubar|media|appicon|--version\n".utf8))
     exit(1)
 }
