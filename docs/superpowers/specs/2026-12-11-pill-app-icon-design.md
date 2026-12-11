@@ -164,4 +164,4 @@ pill once into a PNG; no window, no pid file, no signal to the live overlay).
 
 ## Open questions
 
-See the end of the plan.
+None: the owner accepted every default marked (call) on 2026-12-11. See "Settled questions" at the end of the plan.

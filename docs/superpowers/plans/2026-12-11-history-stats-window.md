@@ -78,7 +78,7 @@ README.md, CLAUDE.md          docs, Platform support table
 ### Task 1: `xhisper.sh` writes the app and the stats
 
 **Files:**
-- Modify: `xhisper.sh` (config block ~206-292, `save_history` ~571, `transcribe` / `recheck_language` ~784-844, `fail` ~409, `cleanup` ~1361, main flow ~1482-1647), `default_xhisperrc`, `CLAUDE.md` ("Runtime state" list)
+- Modify: `xhisper.sh` (config block ~206-292, `save_history` ~571, `auto_edit_text` ~1055, `transcribe` / `recheck_language` ~784-844, `fail` ~409, `cleanup` ~1361, main flow ~1482-1647), `default_xhisperrc`, `CLAUDE.md` ("Runtime state" list)
 - Create: `tests/test_stats.py`
 
 **Interfaces:**
@@ -87,7 +87,9 @@ README.md, CLAUDE.md          docs, Platform support table
   - `STATS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/xhisper/stats.jsonl"`, `export XHISPER_STATS_FILE="$STATS_FILE"` (beside `HISTORY_FILE`)
   - `LANGUAGE_FILE="$RUNTIME_DIR/stt-language.txt"` (removed in `cleanup`)
   - `count_words TEXT` prints an integer
-  - `save_history TEXT APP`
+  - `save_history TEXT APP` (the text reaches `jq` on stdin, never in argv)
+  - `llm_request_body SYSTEM_FILE MODEL` (stdin = the user message; prints the chat-completions JSON body)
+  - `LLM_SYSTEM_FILE="$RUNTIME_DIR/llm-system.txt"` (0600, removed right after the call and in `cleanup`)
   - `write_stats OUTCOME SECONDS WORDS RAW_WORDS APP LANGUAGE STOP_TO_PASTE` (at most one line per run)
   - `response_language RAW_RESPONSE` prints the last document's `.language`, lowercased, or nothing
 - Line formats: spec, "Data layer".
@@ -130,6 +132,17 @@ class SaveHistory(unittest.TestCase):
         self.assertEqual(list(last(hist)), ["time", "text"])
     def test_trim(self):          # history_size=2, three saves -> 2 lines, newest last
     def test_mode(self):          self.assertEqual(stat.S_IMODE(os.stat(hist).st_mode), 0o600)
+    def test_text_roundtrip(self):  # save_history "$T" "" with T = 'a "q" \\ b\n- c  é ع $(x) `y`'
+        self.assertEqual(last(hist)["text"], T)
+
+class NoTranscriptInArgv(unittest.TestCase):
+    def test_no_arg_text(self):   # the dictation must never be a jq argument (visible in ps)
+        self.assertNotRegex(open(SCRIPT, encoding="utf-8").read(), r"--arg (text|system)\b")
+    def test_request_body(self):  # printf '<transcript>\nhi "there"\n</transcript>' | llm_request_body "$S/sys" m1   ($S/sys holds 'SYS "x"\nline2')
+        body = json.loads(out)
+        self.assertEqual(body, {"model": "m1", "temperature": 0, "messages": [
+            {"role": "system", "content": 'SYS "x"\nline2'},
+            {"role": "user", "content": '<transcript>\nhi "there"\n</transcript>'}]})
 
 class WriteStats(unittest.TestCase):
     def test_pasted_line(self):   # write_stats pasted 12.4 31 34 com.google.Chrome en 1.42
@@ -168,7 +181,7 @@ count_words() {
 }
 ```
 
-`save_history`: second argument, passed as `--arg app "$2"`; filter `{time: $time, text: $text} + (if $app == "" then {} else {app: $app} end)`. Nothing else in it changes.
+`save_history`: second argument, passed as `--arg app "$2"`. The text no longer goes through `--arg text` (argv, visible in `ps`): `printf '%s' "$1" | jq -Rsc --arg time … --arg app "$2" '{time: $time, text: .} + (if $app == "" then {} else {app: $app} end)'`. `printf` is a bash builtin, so nothing private reaches a process's arguments. Nothing else in it changes.
 
 ```bash
 # One line per run in stats.jsonl: counts and timings only, never any text.
@@ -192,6 +205,22 @@ write_stats() {
 
 `response_language`: `printf '%s' "$1" | jq -s -r '.[-1].language // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]'`.
 
+- [ ] **Step 4b: Transcript out of argv in the auto-edit request** (existing leak, owner asked for the fix 2026-12-11). In `auto_edit_text`, the `jq -n --arg system … --arg text …` call put the system prompt (vocabulary, screen context) and the dictation in `jq`'s arguments. Replace it with:
+
+```bash
+# Chat-completions body. The user message comes on stdin and the system prompt
+# from a 0600 file, so neither is ever an argument of a process (ps).
+llm_request_body() {
+  jq -Rs --rawfile system "$1" --arg model "$2" '{
+    model: $model,
+    messages: [ { role: "system", content: $system }, { role: "user", content: . } ],
+    temperature: 0
+  }'
+}
+```
+
+Call site: `( umask 077; printf '%s' "$system_prompt" > "$LLM_SYSTEM_FILE" )`, then `printf '<transcript>\n%s\n</transcript>' "$raw_text" | llm_request_body "$LLM_SYSTEM_FILE" "$llm_model" > "$LLM_REQUEST" 2>/dev/null`, then `rm -f "$LLM_SYSTEM_FILE"` (also in `cleanup`'s `rm -f`). The body must stay byte-for-byte what it was (same keys, same `<transcript>` wrapping): the answer guard depends on it. `--rawfile` needs jq 1.6 or newer (Ubuntu 22.04 has 1.6, this Mac 1.7.1): say so in README's dependencies. Check the rest of `xhisper.sh` for any other `jq --arg` or command argument fed from `$TRANSCRIPTION`, `$raw_text`, `$PASTE_TEXT` or `$SCREEN_CONTEXT` and move it to stdin the same way; list what you found in the commit body.
+
 - [ ] **Step 5: Language in `transcribe` and `recheck_language`.** In `transcribe`: the `stt_request` format argument is `verbose_json` when `[ "$stats" = "true" ] && [ -z "$stt_model" ] && [ -z "$language" ]`, else empty as today. After the transcript is parsed, write `$LANGUAGE_FILE`: `response_language "$raw_response"` when the format was `verbose_json`; the configured `$language` when it is set and `stt_model` is empty; empty otherwise. In `recheck_language`: overwrite it with `en` when `choice` is `en`, with the lowercased `auto_lang` when the text is kept as heard and `auto_lang` is not empty. The transcript parsing itself does not change.
 
 - [ ] **Step 6: The four call sites.**
@@ -210,7 +239,7 @@ Run: `bash -n xhisper.sh && make check`. Expected: `test_stats` all OK, everythi
 
 ```bash
 git add xhisper.sh default_xhisperrc CLAUDE.md tests/test_stats.py
-git commit -m "feat: app on history lines, stats.jsonl (counts only)"
+git commit -m "feat: app on history lines, stats.jsonl (counts only); transcript out of jq argv"
 ```
 
 ### Task 2: `xhisper-learn` counts learned and unlearned words
@@ -908,19 +937,21 @@ README rows.
 
 ---
 
-## Unresolved questions
+## Settled questions
 
-1. Min 600 × 360, smaller saved size reset to 720 × 500, no single-list fallback (mockup page said fallback under 560): ok?
-2. Language: `verbose_json` only with auto-picked model + empty `language`; with `language : en` write `en` unless the recheck kept another language; custom `stt-model` = none. Ok, or no language for now?
-3. Words learned = learned − unlearned; hand `xhisper-learn add` not counted: ok?
-4. App and language shares by words (plan) or by dictation count?
-5. Stop to paste: median (plan) or mean?
-6. Dictation starting while Stats shows: close the window like History (plan) or keep it, without keys?
-7. Double tap / History chip on a window showing Stats: switch to History (plan)?
-8. `xhisper --stats` on Linux before the port: error line (plan) or open History?
-9. Hidden `Xhisper history --snapshot` (offscreen PNG, no window, no input) so agents check layout without you: ok?
-10. Three short Mac sessions (5 + 15 + 10 min, one per phase) or one at the end?
-11. Copied: keep the button turning into "✓ Copied" (plan), not the mockup's inline text?
-12. Linux History edit drops `app` until the port: fix `update_history` now, untested from the Mac, or in the port (plan)?
-13. Settled 2026-12-11: mockups stay local, spec only for the Linux port.
-14. Seen while reading, not in this plan: `save_history` and the auto-edit request pass the transcript to `jq --arg` (argv). Fix here?
+The owner accepted every default on 2026-12-11:
+
+1. Min 600 × 360; a smaller saved size is reset to 720 × 500; no single-list fallback.
+2. Language: `verbose_json` only with an auto-picked model and empty `language`; `language : en` writes `en` unless the recheck kept another language; custom `stt-model` = none.
+3. Words learned = learned − unlearned; a hand `xhisper-learn add` is not counted.
+4. App and language shares by words.
+5. Stop to paste: median.
+6. A dictation starting while Stats shows closes the window, like History.
+7. Double tap / History chip on a window showing Stats switches to History.
+8. `xhisper --stats` on Linux before the port: an error line.
+9. Hidden `Xhisper history --snapshot` is kept.
+10. Three short Mac sessions (5 + 15 + 10 min), one per phase.
+11. Copied: the button turns into "✓ Copied", as today.
+12. Linux History edit dropping `app`: fixed in the Linux port, not here.
+13. Mockups stay local; the spec is the reference for the Linux port.
+14. The `jq --arg` transcript leak is fixed in Task 1 (Step 4b and `save_history`).

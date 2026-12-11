@@ -425,15 +425,14 @@ How to test for real: first on a private Xvfb + openbox display (start a Chrome 
 
 ---
 
-## Unresolved questions
+## Settled questions
 
-Defaults the plan assumes; say so to change one.
+The owner accepted every default on 2026-12-11:
 
-1. Silent / Cancelled bars: ink, or app colours dimmed? Assumed ink.
-2. Pocket sinks before the pill leaves: every exit 0.2 s later. Assumed OK.
-3. `pill-app-icon : false` with colours on = coloured bars, no pocket. Assumed OK (keys independent).
-4. Keep dev aids `Xhisper appicon` and `notify --snapshot`? Assumed yes (they replace the screen for Tasks 3-5).
-5. History rise (chip, double tap): pocket fades with the pill, no sink. Assumed OK.
-6. Stop following the app once Failed / No sound / Cancelled shows. Assumed OK.
-
-Settled 2026-12-11: mockups stay local (spec only for Linux); work on `main`, commit and push without asking.
+1. Silent / Cancelled bars are ink.
+2. The pocket sinks before the pill leaves (every exit 0.2 s later).
+3. `pill-app-icon` and `pill-app-colors` are independent (colours without pocket is possible).
+4. Dev aids `Xhisper appicon` and `notify --snapshot` are kept.
+5. History rise (chip, double tap): the pocket fades with the pill, no sink.
+6. The pill stops following the app once Failed / No sound / Cancelled shows. While Recording / Transcribing / Editing it follows the frontmost app, because the paste goes to whatever is in front then.
+7. Mockups stay local (spec only for Linux); work on `main`, commit and push without asking.
