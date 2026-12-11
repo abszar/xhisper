@@ -15,6 +15,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = tempfile.mkdtemp()
 os.environ["XDG_CONFIG_HOME"] = CONFIG  # never touch the real dictionary
+os.environ["XHISPER_STATS_FILE"] = os.path.join(tempfile.mkdtemp(), "state", "stats.jsonl")  # nor the real stats
 
 
 def load():
@@ -437,3 +438,119 @@ class SpacingFallback(unittest.TestCase):
         self.assertFalse(self.decide("U", last=None))                          # nothing pasted yet
         self.assertFalse(self.decide("U", last=dict(self.LAST, last=" ")))     # ended with a space
         self.assertFalse(self.decide("U", text=", and"))                       # starts with punctuation
+
+
+class Stats(unittest.TestCase):
+    """Learned and unlearned words are counted in stats.jsonl, never named."""
+
+    def setUp(self):
+        self.clean()
+
+    def tearDown(self):
+        self.clean()
+
+    def clean(self):
+        # Every test starts with no dictionary, no stats file and no xhisperrc
+        # (class Config writes the same file), so the order never matters.
+        for path in (learn.DICTIONARY_FILE, learn.STATS_FILE, learn.CONFIG_FILE):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+    def lines(self):
+        try:
+            with open(learn.STATS_FILE) as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except FileNotFoundError:
+            return []
+
+    def run_main(self, *args, stdin=""):
+        from unittest import mock
+        import io
+        with mock.patch.object(sys, "argv", ["xhisper-learn", *args]), \
+                mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            learn.main()
+
+    def write_config(self, text):
+        os.makedirs(os.path.dirname(learn.CONFIG_FILE), exist_ok=True)
+        with open(learn.CONFIG_FILE, "w") as f:
+            f.write(text)
+
+    def test_learned_line(self):
+        learn.record_stat("learned", 2)
+        [line] = self.lines()
+        self.assertEqual(sorted(line), ["count", "event", "time"])
+        self.assertEqual((line["event"], line["count"]), ("learned", 2))
+        self.assertRegex(line["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}$")
+        self.assertEqual(stat.S_IMODE(os.stat(learn.STATS_FILE).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(learn.STATS_FILE)).st_mode), 0o700)
+
+    def test_zero_writes_nothing(self):
+        learn.record_stat("learned", 0)
+        self.assertFalse(os.path.exists(learn.STATS_FILE))
+
+    def test_disabled(self):
+        self.write_config("stats : false\n")
+        learn.record_stat("learned", 1)
+        self.assertFalse(os.path.exists(learn.STATS_FILE))
+
+    def test_other_value_disables(self):
+        self.write_config("stats : no\n")
+        learn.record_stat("learned", 1)
+        self.assertFalse(os.path.exists(learn.STATS_FILE))
+
+    def test_absent_or_empty_enables(self):
+        self.write_config("stats :\n")
+        self.assertTrue(learn.stats_enabled())
+        self.write_config("auto-edit : true\n")
+        self.assertTrue(learn.stats_enabled())
+        self.write_config("stats : true # counts only\n")
+        self.assertTrue(learn.stats_enabled())
+
+    def test_never_raises(self):
+        saved = learn.STATS_FILE
+        try:
+            learn.STATS_FILE = "/dev/null/nope/stats.jsonl"
+            learn.record_stat("learned", 1)
+        finally:
+            learn.STATS_FILE = saved
+
+    def test_diff_counts(self):
+        self.run_main("diff", stdin=json.dumps({"old": "we use Zorblacks", "new": "we use Zorblax"}))
+        [line] = self.lines()
+        self.assertEqual((line["event"], line["count"]), ("learned", 1))
+
+    def test_remove_counts(self):
+        self.run_main("add", "Zorblax")
+        self.run_main("remove", "Zorblax")
+        [line] = self.lines()
+        self.assertEqual((line["event"], line["count"]), ("unlearned", 1))
+        self.run_main("remove", "Nothere")
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_add_not_counted(self):
+        self.run_main("add", "Zorblax")
+        self.assertEqual(self.lines(), [])
+
+    def test_no_word_in_file(self):
+        self.run_main("diff", stdin=json.dumps({"old": "we use Zorblacks", "new": "we use Zorblax"}))
+        self.assertIn("Zorblax", learn.load_dictionary())
+        with open(learn.STATS_FILE) as f:
+            self.assertNotIn("Zorblax", f.read())
+
+    def test_follow_counts(self):
+        saved = {k: getattr(learn, k) for k in ("POLL_SECONDS", "SETTLE_SECONDS", "WATCH_SECONDS", "announce", "log")}
+        try:
+            learn.POLL_SECONDS, learn.SETTLE_SECONDS, learn.WATCH_SECONDS = 0.005, 0.03, 0.4
+            learn.announce = lambda words: None
+            learn.log = lambda message: None
+            reader = PasteTimeDifferences.FakeReader(["goes. Ok, now I'm trying the push to talk.",
+                                                      "goes. Ok, now I'm trying the ZORBIX to talk."])
+            learn.follow(reader, learn.tokenize("Ok, now I'm trying the push to talk."))
+        finally:
+            for k, v in saved.items():
+                setattr(learn, k, v)
+        [line] = self.lines()
+        self.assertEqual((line["event"], line["count"]), ("learned", 1))

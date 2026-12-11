@@ -43,6 +43,10 @@ import unicodedata
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "xhisper")
 DICTIONARY_FILE = os.path.join(CONFIG_DIR, "dictionary.txt")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "xhisperrc")
+# Same file as xhisper.sh's write_stats (it exports XHISPER_STATS_FILE):
+# counts only, never a word.
+STATS_FILE = os.environ.get("XHISPER_STATS_FILE") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "xhisper", "stats.jsonl")
 LEARNED_PILL_MS = 6000  # time to reach the Unlearn button (more while hovered)
 
 
@@ -273,6 +277,27 @@ def config_value(key, default=""):
     except OSError:
         pass
     return default
+
+
+def stats_enabled():
+    """The `stats` key, same rule as xhisper.sh: absent, empty or true is on;
+    any other value is off."""
+    return (config_value("stats", "true") or "true") == "true"
+
+
+def record_stat(event, count):
+    """Append one counts-only line to stats.jsonl (0600 under a 0700 dir).
+    Never raises: a stats failure must not cost a learned word."""
+    try:
+        if count <= 0 or not stats_enabled():
+            return
+        line = json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": event, "count": count})
+        os.makedirs(os.path.dirname(STATS_FILE), mode=0o700, exist_ok=True)
+        fd = os.open(STATS_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 
 def play(sound):
@@ -622,6 +647,7 @@ def follow(reader, target):
             if pending and seen >= 2:
                 log("text left the field (sent?) with fix pending: " + ", ".join(pending))
                 learned = add_words(pending)
+                record_stat("learned", len(learned))
                 log("learned: " + (", ".join(learned) or "nothing new"))
                 announce(learned)
                 done.update(pending)
@@ -649,6 +675,7 @@ def follow(reader, target):
         seen += 1
         if pending and time.time() - since >= SETTLE_SECONDS:
             learned = add_words(pending)
+            record_stat("learned", len(learned))
             log("learned: " + (", ".join(learned) or "nothing new"))
             announce(learned)
             done.update(pending)
@@ -806,7 +833,9 @@ def main():
         for w in add_words(args):
             print(w)
     elif cmd == "remove":
-        for w in remove_words(args):
+        removed = remove_words(args)
+        record_stat("unlearned", len(removed))
+        for w in removed:
             print(w)
     elif cmd == "list":
         for w in load_dictionary():
@@ -814,6 +843,7 @@ def main():
     elif cmd == "diff":
         data = json.load(sys.stdin)
         learned = add_words(corrections(tokenize(data.get("old", "")), tokenize(data.get("new", ""))))
+        record_stat("learned", len(learned))
         for w in learned:
             print(w)
     elif cmd in ("context", "before"):
