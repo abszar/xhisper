@@ -2431,7 +2431,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 showToast(.failed)
                 return
             }
-            saved = HistoryEntry(time: entry.time, text: newText)
+            saved = entry.with(text: newText)
             entries[index] = saved!
         } else if toastKind == .failed {
             dismissToast()

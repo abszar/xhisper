@@ -1,11 +1,17 @@
 import Foundation
 
-// The dictation history written by xhisper.sh (JSON lines {time, text}, 0600,
+// The dictation history written by xhisper.sh (JSON lines {time, text, app?}, 0600,
 // trimmed to history-size). Shared by the overlay and the history window.
 
 struct HistoryEntry: Equatable {
     let time: String
     let text: String
+    /// Bundle id of the app the dictation went to; "" on old lines or when unknown.
+    var app: String = ""
+
+    /// Same entry with new text: an edit keeps its time and app, so the copy in
+    /// memory stays equal to the line written back.
+    func with(text: String) -> HistoryEntry { HistoryEntry(time: time, text: text, app: app) }
 }
 
 enum HistoryStore {
@@ -18,7 +24,7 @@ enum HistoryStore {
     static func parse(_ line: Substring) -> HistoryEntry? {
         guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
               let text = obj["text"] as? String, !text.isEmpty else { return nil }
-        return HistoryEntry(time: obj["time"] as? String ?? "", text: text)
+        return HistoryEntry(time: obj["time"] as? String ?? "", text: text, app: obj["app"] as? String ?? "")
     }
 
     /// Newest first.
@@ -91,23 +97,25 @@ enum HistoryStore {
         return false
     }
 
-    /// Same shape as xhisper.sh's `jq -c` line: {"time":...,"text":...}.
+    /// Same shape as xhisper.sh's `jq -c` line: {"time":...,"text":...}, plus
+    /// ,"app":... when the app is known.
     static func encode(_ e: HistoryEntry) -> String {
         func quoted(_ s: String) -> String {
             let data = try! JSONSerialization.data(withJSONObject: [s], options: [.withoutEscapingSlashes])
             return String(String(decoding: data, as: UTF8.self).dropFirst().dropLast())
         }
-        return "{\"time\":\(quoted(e.time)),\"text\":\(quoted(e.text))}"
+        let app = e.app.isEmpty ? "" : ",\"app\":\(quoted(e.app))"
+        return "{\"time\":\(quoted(e.time)),\"text\":\(quoted(e.text))\(app)}"
     }
 
-    /// Replace one entry's text in place (matched on time and old text):
+    /// Replace one entry's text in place (matched on time, old text and app; the app is kept):
     /// temp file created 0600, then renamed over the history.
     @discardableResult
     static func update(_ path: String, entry: HistoryEntry, newText: String) -> Bool {
         guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
         var lines = s.components(separatedBy: "\n")
         guard let i = lines.indices.reversed().first(where: { parse(Substring(lines[$0])) == entry }) else { return false }
-        lines[i] = encode(HistoryEntry(time: entry.time, text: newText))
+        lines[i] = encode(entry.with(text: newText))
         let tmp = path + ".tmp"
         let fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
         guard fd >= 0 else { return false }

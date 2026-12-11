@@ -116,6 +116,17 @@ check((hs.st_mode & 0o777) == 0o600, "history stays 0600")
 check(!FileManager.default.fileExists(atPath: hist + ".tmp"), "no temp file left")
 check(!HistoryStore.update(hist, entry: HistoryEntry(time: "nope", text: "x"), newText: "y"), "unknown entry not updated")
 try? FileManager.default.removeItem(atPath: hist)
+// The app (bundle id) xhisper.sh writes after time and text, only when known.
+check(HistoryStore.parse("{\"time\":\"t1\",\"text\":\"hi\",\"app\":\"com.apple.TextEdit\"}") == HistoryEntry(time: "t1", text: "hi", app: "com.apple.TextEdit"), "history line: app read")
+check(HistoryStore.parse("{\"time\":\"t1\",\"text\":\"hi\"}")?.app == "", "old line: no app")
+check(HistoryStore.parse("{\"time\":\"t1\",\"text\":\"hi\",\"app\":7}")?.app == "", "app of the wrong type ignored")
+check(HistoryStore.encode(HistoryEntry(time: "t1", text: "hi")) == "{\"time\":\"t1\",\"text\":\"hi\"}", "encode without app unchanged")
+check(HistoryStore.encode(HistoryEntry(time: "t1", text: "hi", app: "a.b")) == "{\"time\":\"t1\",\"text\":\"hi\",\"app\":\"a.b\"}", "encode keeps app")
+check(HistoryEntry(time: "t1", text: "old", app: "a.b").with(text: "new") == HistoryEntry(time: "t1", text: "new", app: "a.b"), "with(text:) keeps time and app")
+try? "{\"time\":\"t1\",\"text\":\"old\",\"app\":\"a.b\"}\n".write(toFile: hist, atomically: true, encoding: .utf8)
+check(HistoryStore.update(hist, entry: HistoryStore.load(hist)[0], newText: "new"), "update a line with an app")
+check(HistoryStore.load(hist).first == HistoryEntry(time: "t1", text: "new", app: "a.b"), "edit keeps the app")
+try? FileManager.default.removeItem(atPath: hist)
 
 // --- ComboDetector (Option then Control) ---
 var combo = ComboDetector()
