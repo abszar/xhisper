@@ -228,6 +228,24 @@ enum PillMotion {
     }
 }
 
+/// Where the pill is in its life. sinking: the pocket goes down before the
+/// exit; the pill is leaving but still stands, opaque, in its entry pose.
+enum PillPhase {
+    case shown, sinking, closing(PillMotion.Pose), launching(PillMotion.Pose)
+
+    /// Leaving: it takes no hand-off and starts no second close.
+    var isLeaving: Bool { if case .shown = self { return false } else { return true } }
+
+    /// The chip takes hover and clicks while the pill stands: shown, and during
+    /// the sink (the chip is still on screen there; a click rises into History).
+    var chipLive: Bool {
+        switch self {
+        case .shown, .sinking: return true
+        case .closing, .launching: return false
+        }
+    }
+}
+
 /// One eased value over time (time in seconds, any clock).
 struct PillTween {
     var from: Double, to: Double, start: Double, duration: Double

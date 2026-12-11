@@ -401,6 +401,11 @@ check(lateRise.value(at: 103) == 0 && lateRise.value(at: 103.31) == 22, "an icon
 check(PillMotion.pocketRise(entryStart: 100, now: 100, reduceMotion: true).value(at: 100) == 22, "Reduce Motion: pocket up at once")
 check(PillMotion.exitDelay(rise: 22, reduceMotion: false) == 0.2 && PillMotion.exitDelay(rise: 9, reduceMotion: false) == 0.2
       && PillMotion.exitDelay(rise: 0.3, reduceMotion: false) == 0 && PillMotion.exitDelay(rise: 22, reduceMotion: true) == 0, "the pocket sinks 0.2 s before the exit")
+let leavingPose: PillMotion.Pose = (0, 1)
+check(!PillPhase.shown.isLeaving && PillPhase.sinking.isLeaving && PillPhase.closing(leavingPose).isLeaving
+      && PillPhase.launching(leavingPose).isLeaving, "sinking, closing and launching are leaving: no hand-off, no new close")
+check(PillPhase.shown.chipLive && PillPhase.sinking.chipLive && !PillPhase.closing(leavingPose).chipLive
+      && !PillPhase.launching(leavingPose).chipLive, "the chip takes clicks while shown and during the pocket's sink")
 let sink = rise.retarget(0, at: 100.35, duration: PillMotion.pocketSinkSeconds, curve: .in)
 check(sink.value(at: 100.35) == rise.value(at: 100.35) && sink.value(at: 100.56) == 0, "a done during the rise sinks from where the pocket is")
 let swapStart = PillMotion.iconSwap(elapsed: 0, reduceMotion: false), swapMid = PillMotion.iconSwap(elapsed: 0.12, reduceMotion: false)

@@ -60,7 +60,8 @@ enum PillPocket {
         return value == "true"
     }
 
-    /// Every dictation state has the pocket; the Learned notice does not.
+    /// Every dictation state has the pocket and the app colours; the Learned
+    /// notice has neither.
     static func shows(state: String) -> Bool { state != "learned" }
 
     /// The bundle id to switch the icon to, nil = keep the current one: no

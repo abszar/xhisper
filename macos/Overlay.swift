@@ -163,10 +163,8 @@ final class Pill {
     /// Per bundle id: its icon and the bar colours sampled from it once (nil: ink).
     var appCache: [String: (image: NSImage?, palette: [IconPalette.RGB]?)] = [:]
 
-    /// sinking: the pocket goes down before the exit; the pill is leaving but
-    /// still stands in its entry pose (phaseStart untouched).
-    enum Phase { case shown, sinking, closing(PillMotion.Pose), launching(PillMotion.Pose) }
-    var phase = Phase.shown
+    /// sinking keeps phaseStart: the pill still stands in its entry pose.
+    var phase = PillPhase.shown
     var phaseStart = 0.0
     var closeGeneration = 0
 
@@ -176,7 +174,7 @@ final class Pill {
     var monitors: [Any] = []
     var timer: Timer?
 
-    var isLeaving: Bool { if case .shown = phase { return false } else { return true } }
+    var isLeaving: Bool { phase.isLeaving }
     /// No sound / Failed / Learned wait for the pointer to leave. A dictation
     /// pill goes at once (the user's attention is on the pasted text), and so
     /// does Cancelled: a quiet acknowledgement of Escape.
@@ -197,8 +195,8 @@ final class Pill {
         barAlpha = PillTween(Double(PillLayout.barAlpha(state)))
         coralMix = PillTween(state == "error" ? 1 : 0)
         chip = PillTween(chipFill.rest)
-        iconOn = !learned && PillPocket.enabled(env["XHISPER_PILL_APP_ICON"])
-        colorsOn = !learned && PillPocket.enabled(env["XHISPER_PILL_APP_COLORS"])
+        iconOn = PillPocket.shows(state: state) && PillPocket.enabled(env["XHISPER_PILL_APP_ICON"])
+        colorsOn = PillPocket.shows(state: state) && PillPocket.enabled(env["XHISPER_PILL_APP_COLORS"])
         paletteMix = PillTween(colorsOn && PillLayout.usesPalette(state) ? 1 : 0)
         topInset = PillLayout.topInset(pocket: iconOn)
 
@@ -244,7 +242,11 @@ final class Pill {
         p.contentView = view
         panel = p
         phaseStart = now()
-        tick()
+        // Place it and order it front before the first look at the app: loading
+        // and sampling an icon takes 25-50 ms, and the first frame must not wait.
+        // The timer's first tick looks (the pill is still near alpha 0 then, and
+        // the colours crossfade in from ink anyway).
+        tick(lookAtApp: false)
         p.orderFrontRegardless()
 
         // Global monitors see moves over other apps (no Accessibility needed for
@@ -333,11 +335,15 @@ final class Pill {
             startExit()
             return
         }
-        // Sink the pocket first, then the usual exit.
+        // Sink the pocket first, then the usual exit. The chip stays live
+        // meanwhile (pointerMoved keeps its hit area): the pill is still opaque.
         phase = .sinking
-        panel?.ignoresMouseEvents = true
         pocket = pocket.retarget(0, at: t, duration: delay, curve: .in)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.startExit() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            // A chip click during the sink rose into History instead.
+            guard let self = self, case .sinking = self.phase else { return }
+            self.startExit()
+        }
     }
 
     private func startExit() {
@@ -433,7 +439,7 @@ final class Pill {
         let mouse = NSEvent.mouseLocation
         let p = PillLayout.pillPoint(screen: mouse, panelFrame: panel.frame, topInset: topInset)
         pointerInside = CGRect(x: 0, y: 0, width: pillWidth, height: PillLayout.height).contains(p)
-        let inHit = showChip && !isLeaving && hitRect.contains(p)
+        let inHit = showChip && phase.chipLive && hitRect.contains(p)
         // While the button is held, keep the clicks: its mouseUp must come back here.
         if !chipPressed && panel.ignoresMouseEvents == inHit { panel.ignoresMouseEvents = !inHit }
         setChipHover(inHit)
@@ -449,7 +455,7 @@ final class Pill {
     }
 
     func mouseDown(at p: CGPoint) {
-        guard showChip, !isLeaving, hitRect.contains(p) else { return }
+        guard showChip, phase.chipLive, hitRect.contains(p) else { return }
         chipPressed = true
         chip = PillTween(chipFill.pressed)  // pressed is instant
         view.needsDisplay = true
@@ -472,6 +478,9 @@ final class Pill {
     func riseIntoHistory() {
         launchHistory()
         let t = now()
+        // From the sink: the rise does not sink, the pocket fades with the pill
+        // from where it stands (the pending exit sees .launching and skips).
+        if case .sinking = phase { pocket = PillTween(pocket.value(at: t)) }
         phase = .launching(pose(at: t))
         phaseStart = t
         DispatchQueue.main.asyncAfter(deadline: .now() + PillMotion.launchSeconds + 0.04) { Overlay.quit() }
@@ -538,12 +547,12 @@ final class Pill {
         meter.push(db: db)
     }
 
-    func tick() {
+    func tick(lookAtApp: Bool = true) {
         guard let panel = panel else { return }
         let t = now()
         if state == "recording" && !isLeaving { sampleLevel() }
         checkHistoryFlag(at: t)
-        followApp(at: t)
+        if lookAtApp { followApp(at: t) }
         let p = pose(at: t)
         let m = PillLayout.shadowMargin
         panel.setFrameOrigin(NSPoint(x: origin.x - m, y: origin.y - m - p.offset))
@@ -750,7 +759,7 @@ enum Overlay {
 
     static func main(_ args: [String]) -> Int32 {
         guard let state = args.first else {
-            FileHandle.standardError.write(Data("usage: Xhisper notify <state> [--timeout MS] [--label TEXT] [--unlearn WORD,...]\nstates: recording, transcribing, editing, done, silent, error, cancelled, learned, hide\n".utf8))
+            FileHandle.standardError.write(Data("usage: Xhisper notify <state> [--timeout MS] [--label TEXT] [--unlearn WORD,...] [--snapshot FILE [--app BUNDLE_ID]]\nstates: recording, transcribing, editing, done, silent, error, cancelled, learned, hide\n".utf8))
             return 1
         }
         func value(_ flag: String) -> String? {
