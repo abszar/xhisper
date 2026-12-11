@@ -172,4 +172,4 @@ reachable either way (call).
 
 ## Open questions
 
-See the end of the plan.
+None: the owner accepted every default on 2026-12-11. See "Settled questions" at the end of the plan.

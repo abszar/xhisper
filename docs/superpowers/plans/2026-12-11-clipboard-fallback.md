@@ -562,17 +562,17 @@ How to test for real: make check. The pill on a private Xvfb + openbox display (
 
 ---
 
-## Unresolved questions
+## Settled questions
 
-Defaults the plan assumes; say so to change one.
+The owner accepted every default on 2026-12-11:
 
-1. Copy: "Copied. Paste it anywhere" (plan), "Copied to clipboard", or "Copied. ⌘V to paste"?
-2. Web page focused, no field clicked (Chrome, Claude app outside its box): "Copied" (plan). Pages that take ⌘V on the page itself (Figma, Excalidraw) then need a manual ⌘V. Ok?
-3. A list or table focused (Mail's list, a sidebar): "Copied" (plan). Apps that paste text into a list (Things, Reminders) then need a manual ⌘V. Ok?
-4. Selected spreadsheet cell (Excel): pastes as today (plan). Ok?
-5. Old clipboard lost on "Copied", and clipboard managers keep the dictation. Ok?
-6. Stats: a copied dictation counts in "from stop to paste" (time to clipboard) and under the app that was in front, e.g. Finder (plan). Ok? Show a "left in clipboard" count in Stats (plan: no)?
-7. A sound with "Copied" (plan: none)?
-8. Probe = one extra short process on every non-terminal paste, time logged per dictation. Ok, or only probe certain apps?
-9. Keep `Xhisper focus` and the `Focus:` log line (role + app, never text) for diagnosing? Assumed yes.
-10. History's Paste button keeps its own yes/no rule (plan), not the three answers. Ok?
+1. Pill copy: "Copied. Paste it anywhere".
+2. A web page focused with no field: Copied (canvas apps such as Figma then need a manual ⌘V).
+3. A list or table focused (Mail list, sidebars): Copied.
+4. A selected spreadsheet cell: pastes as today.
+5. On Copied the previous clipboard is not restored (clipboard managers keep the dictation).
+6. Stats: copied counts in every total and under the front app; no separate "left in clipboard" count.
+7. No sound with Copied.
+8. The probe runs on every non-terminal paste.
+9. `Xhisper focus` and the `Focus:` log line (role + app, never text) are kept.
+10. The History window's Paste button keeps its own yes/no rule.
