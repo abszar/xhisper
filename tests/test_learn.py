@@ -121,6 +121,12 @@ class Config(unittest.TestCase):
         self.write("learned-sound : /a#b.aiff\n")
         self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/a#b.aiff")
 
+    def test_non_utf8_file_gives_default(self):
+        self.write("")
+        with open(learn.CONFIG_FILE, "wb") as f:
+            f.write(b"learned-sound : /\xff\xfe.aiff\n")
+        self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/x.aiff")
+
     def test_commented_line_ignored(self):
         self.write("  # learned-sound : /z.aiff\n")
         self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/x.aiff")

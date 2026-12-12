@@ -294,7 +294,7 @@ def config_value(key, default=""):
                 if name.strip(CONFIG_SPACE) != key:
                     continue
                 found = clean_config_value(value)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: not UTF-8 (UnicodeDecodeError)
         pass
     return default if found is None else found
 
