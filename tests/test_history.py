@@ -7,9 +7,12 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -84,29 +87,111 @@ class Lines(unittest.TestCase):
 
 @needs_gtk
 class File(unittest.TestCase):
-    def test_update_in_place(self):
+    def write(self, *lines):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         path = os.path.join(d, "history.jsonl")
-        lines = [history.encode_entry("t1", "one"), history.encode_entry("t2", "two \u00e9")]
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
-        self.assertTrue(history.update_history(("t2", "two \u00e9"), "deux", path))
-        self.assertEqual(history.load_entries(path), [("t2", "deux"), ("t1", "one")])
+        return path
+
+    def test_update_in_place(self):
+        path = self.write(history.encode_entry("t1", "one"), history.encode_entry("t2", "two \u00e9"))
+        E = history.Entry
+        self.assertTrue(history.update_history(E("t2", "two \u00e9"), "deux", path))
+        self.assertEqual(history.load_entries(path), [E("t2", "deux"), E("t1", "one")])
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         with open(path, encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read().split("\n")[1]), {"time": "t2", "text": "deux"})
-        self.assertFalse(history.update_history(("t9", "gone"), "x", path))
+        self.assertFalse(history.update_history(E("t9", "gone"), "x", path))
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n != "history.jsonl"], [])
+
+    def test_edit_keeps_every_key(self):
+        # The owner's rule: an edit replaces the text and nothing else (app included).
+        line = '{"time":"t1","text":"old","app":"google-chrome,Google-chrome","future":{"k":[1,2]}}'
+        path = self.write(line, "not json", '{"time":"t2","text":"other"}')
+        entry = history.load_entries(path)[1]
+        self.assertEqual(entry, history.Entry("t1", "old", "google-chrome,Google-chrome"))
+        self.assertTrue(history.update_history(entry, "new \"q\" \u00e9", path))
+        with open(path, encoding="utf-8") as f:
+            written = f.read().split("\n")
+        self.assertEqual(written[0], '{"time":"t1","text":"new \\"q\\" \u00e9","app":"google-chrome,Google-chrome",'
+                                     '"future":{"k":[1,2]}}')
+        self.assertEqual(written[1:], ["not json", '{"time":"t2","text":"other"}', ""])
+        self.assertEqual(history.load_entries(path)[1], history.Entry("t1", "new \"q\" \u00e9", "google-chrome,Google-chrome"))
+
+    def test_edit_matches_the_app_too(self):
+        path = self.write('{"time":"t1","text":"same","app":"a"}', '{"time":"t1","text":"same","app":"b"}')
+        self.assertTrue(history.update_history(history.Entry("t1", "same", "a"), "fixed", path))
+        self.assertEqual(history.load_entries(path), [history.Entry("t1", "same", "b"), history.Entry("t1", "fixed", "a")])
+
+    def test_parse_line(self):
+        self.assertEqual(history.parse_line('{"time":"t1","text":"hi","app":"x"}'), history.Entry("t1", "hi", "x"))
+        self.assertEqual(history.parse_line('{"time":"t1","text":"hi"}').app, "")
+        self.assertEqual(history.parse_line('{"time":"t1","text":"hi","app":7}').app, "")
+        for bad in ("not json", '{"time":"t1","text":""}', "[1]", ""):
+            self.assertIsNone(history.parse_line(bad))
 
     def test_same_shape_as_jq(self):
         self.assertEqual(history.encode_entry("t", 'a "b"'), '{"time":"t","text":"a \\"b\\""}')
 
     def test_arrival(self):
-        a, b, c, d = ("1", "a"), ("2", "b"), ("3", "c"), ("4", "d")
+        E = history.Entry
+        a, b, c, d = E("1", "a"), E("2", "b"), E("3", "c"), E("4", "d")
         self.assertEqual(history.arrival([b, a], [b, a]), ("same",))
         self.assertEqual(history.arrival([b, a], [c, b, a]), ("insert", 1, 2))
         self.assertEqual(history.arrival([c, b, a], [d, c, b]), ("insert", 1, 2))  # trimmed
-        self.assertEqual(history.arrival([b, a], [("2", "edited"), a]), ("rebuild",))
+        self.assertEqual(history.arrival([b, a], [E("2", "edited"), a]), ("rebuild",))
         self.assertEqual(history.arrival([], [a]), ("rebuild",))
+
+
+@needs_gtk
+class Config(unittest.TestCase):
+    """xhisperrc as xhisper.sh reads it, through xhisper-learn's one reader."""
+
+    def rc(self, text):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "xhisperrc")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        patcher = mock.patch.object(history.LEARN, "CONFIG_FILE", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_one_implementation(self):
+        self.assertIsNotNone(history.LEARN)
+        self.assertTrue(os.path.samefile(history.LEARN.__file__, os.path.join(HERE, "..", "xhisper-learn")))
+
+    def test_rule(self):
+        self.rc('# history-size : 5\nhistory-size : 50 # mine\ntyping-wpm : "60"\nstats : false\n'
+                'history-size : 30\nbroken line\nstart-sound : "/a b/c #1.aiff" # x\nx : a#b\n'
+                "  stt-url  :  https://h:8080/v1  \nq : 'single' # c\n")
+        self.assertEqual(history.config_value("history-size"), "30")       # last line wins, comment skipped
+        self.assertEqual(history.config_value("typing-wpm"), "60")         # quoted
+        self.assertEqual(history.config_value("start-sound"), "/a b/c #1.aiff")
+        self.assertEqual(history.config_value("x"), "a#b")                 # no whitespace before #
+        self.assertEqual(history.config_value("stt-url"), "https://h:8080/v1")
+        self.assertEqual(history.config_value("q"), "'single'")            # single quotes stay
+        self.assertEqual(history.config_value("broken line"), "")          # no colon: empty value
+        self.assertIsNone(history.config_value("absent"))
+        self.assertEqual(history.config_value("absent", "d"), "d")
+
+    def test_history_size(self):
+        cases = {"": 20, "history-size : 30\n": 30, "history-size : 0\n": 0, "history-size : lots\n": 0,
+                 "history-size :\n": 0, "history-size : 5.0\n": 0, "history-size : -3\n": -3,
+                 "history-size : +7\n": 7, "history-size : 1_0\n": 0, "history-size : 9 # n\n": 9,
+                 'history-size : "12"\n': 12, "history-size : 40\nhistory-size : x\n": 0}
+        for text, size in cases.items():
+            self.rc(text)
+            self.assertEqual(history.history_size(), size, text)
+
+    def test_history_size_matches_the_shell(self):
+        # xhisper.sh keeps history when `[ "$history_size" -gt 0 ]` holds.
+        for value in ("20", "0", "lots", "", "5.0", "-3", "+7", "007"):
+            shell = subprocess.run(["bash", "-c", '[ "$1" -gt 0 ] 2>/dev/null', "_", value]).returncode == 0
+            self.rc("history-size : %s\n" % value)
+            self.assertEqual(history.history_size() > 0, shell, value)
 
 
 @needs_gtk

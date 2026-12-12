@@ -16,6 +16,7 @@ the same numbers in logical pixels. The dictated text never goes to argv or
 to the log.
 """
 
+import collections
 import json
 import os
 import re
@@ -324,19 +325,35 @@ def reduce_motion():
 
 # ----- The history file (macos/HistoryStore.swift) ---------------------------
 
-def load_entries(path=HISTORY_FILE):
-    """Newest first, as (time, text) tuples."""
+Entry = collections.namedtuple("Entry", "time text app")
+Entry.__new__.__defaults__ = ("",)
+Entry.__doc__ = """One history line: its stamp, the dictated text and the app's
+window class ("" on old lines or when unknown). Equal entries are the same
+line: an edit is matched on all three."""
+
+
+def parse_line(line):
+    """An Entry, or None for a line that is not one (bad JSON, no text)."""
+    try:
+        item = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"]:
+        return None
+    app = item.get("app")
+    return Entry(str(item.get("time") or ""), item["text"], app if isinstance(app, str) else "")
+
+
+def load_entries(path=None):
+    """Newest first."""
     entries = []
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path or HISTORY_FILE, encoding="utf-8") as f:
             for line in f:
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"]:
-                    entries.append((str(item.get("time") or ""), item["text"]))
-    except OSError:
+                entry = parse_line(line)
+                if entry is not None:
+                    entries.append(entry)
+    except (OSError, ValueError):
         pass
     return list(reversed(entries))
 
@@ -402,22 +419,23 @@ def encode_entry(stamp, text):
     return json.dumps({"time": stamp, "text": text}, ensure_ascii=False, separators=(",", ":"))
 
 
-def update_history(entry, new_text, path=HISTORY_FILE, attempts=3):
-    """Replace one entry's text in place (matched on time and old text):
-    temp file created 0600, then renamed over the history. False on failure."""
+def update_history(entry, new_text, path=None, attempts=3):
+    """Replace one entry's text in place (matched on time, text and app):
+    every other key of its line is kept as it was (app included), only
+    `text` changes. Temp file created 0600, then renamed over the history.
+    False on failure."""
+    path = path or HISTORY_FILE
     try:
         with open(path, encoding="utf-8") as f:
             original = f.read()
-    except OSError:
+    except (OSError, ValueError):
         return False
     lines = original.split("\n")
     for i in range(len(lines) - 1, -1, -1):
-        try:
+        if parse_line(lines[i]) == entry:
             item = json.loads(lines[i])
-        except ValueError:
-            continue
-        if isinstance(item, dict) and (str(item.get("time") or ""), item.get("text")) == entry:
-            lines[i] = encode_entry(entry[0], new_text)
+            item["text"] = new_text
+            lines[i] = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
             break
     else:
         return False
@@ -461,28 +479,56 @@ def arrival(shown, file):
     return ("rebuild",)
 
 
-def config_value(key):
-    """One `key : value` from xhisperrc (whitespace, quotes and a trailing
-    ' # comment' stripped, as xhisper.sh reads it), or None."""
-    try:
-        with open(os.path.join(CONFIG_DIR, "xhisperrc"), encoding="utf-8") as f:
-            for line in f:
-                name, sep, value = line.partition(":")
-                if sep and name.strip() == key:
-                    value = value.strip()
-                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                        return value[1:-1]
-                    return value.split(" #", 1)[0].strip()
-    except OSError:
-        pass
+def load_learn():
+    """xhisper-learn (the sibling file, else the one on PATH) as a module, for
+    its xhisperrc reader: one implementation of xhisper.sh's
+    clean_config_value rule for both programs. Importing it runs nothing
+    (constants, stdlib imports and functions; AT-SPI is imported inside the
+    functions that need it). None when it cannot be found."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "xhisper-learn"), shutil.which("xhisper-learn")):
+        if not path or not os.path.isfile(path):
+            continue
+        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ in bin dirs
+        try:
+            loader = importlib.machinery.SourceFileLoader("xhisper_learn", path)
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("xhisper_learn", loader))
+            loader.exec_module(module)
+            return module
+        except Exception:
+            continue
+        finally:
+            sys.dont_write_bytecode = keep
     return None
 
 
+LEARN = load_learn()
+
+
+def config_value(key, default=None):
+    """One `key : value` from xhisperrc, read exactly as xhisper.sh reads it
+    (xhisper-learn's config_value: comment lines skipped, a quoted value up
+    to its closing quote, else cut at whitespace + '#', the last line for
+    the key wins); `default` when the key never appears."""
+    return LEARN.config_value(key, default) if LEARN is not None else default
+
+
+def whole_number(value):
+    """A value as bash's `[ "$v" -gt 0 ]` reads it: optional sign, ASCII
+    digits; None for anything else (empty, "5.0", "lots")."""
+    return int(value) if value is not None and re.fullmatch(r"[+-]?[0-9]+", value) else None
+
+
 def history_size():
-    try:
-        return int(config_value("history-size") or 20)
-    except ValueError:
+    """history-size as xhisper.sh uses it: 20 when the key is absent, else its
+    number; empty or not a number counts as 0. 0 or less means history off."""
+    value = config_value("history-size")
+    if value is None:
         return 20
+    n = whole_number(value)
+    return n if n is not None else 0
 
 
 # ----- Helpers outside GTK ---------------------------------------------------
@@ -944,7 +990,7 @@ class Row(Gtk.EventBox):
         if not self.editing:
             return
         if saved_text is not None:
-            self.entry = (self.entry[0], saved_text)
+            self.entry = self.entry._replace(text=saved_text)
         self.editing = False
         if self.field is not None:
             self.box.remove(self.field)
@@ -1772,7 +1818,7 @@ class HistoryWindow(Gtk.ApplicationWindow):
                 return
             saved = new_text
             index = self.rows.index(row)
-            self.entries[index] = (entry[0], new_text)
+            self.entries[index] = entry._replace(text=new_text)
         elif self.toast_kind == "failed":
             self.dismiss_toast()
         self.editing = None
