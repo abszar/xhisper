@@ -61,8 +61,9 @@ enum PillPocket {
     }
 
     /// Every dictation state has the pocket and the app colours; the Learned
-    /// notice has neither.
-    static func shows(state: String) -> Bool { state != "learned" }
+    /// notice has neither, nor has a fresh Copied pill (the text did not land
+    /// in that app).
+    static func shows(state: String) -> Bool { state != "learned" && state != "copied" }
 
     /// The bundle id to switch the icon to, nil = keep the current one: no
     /// frontmost app, Xhisper itself, or the same app.

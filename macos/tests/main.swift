@@ -640,6 +640,20 @@ check([0, -25205, -25212].allSatisfy { FocusLogic.answered($0) }, "an AX read th
 check(![-25200, -25201, -25202, -25204, -25208, -25211, -25214, 1].contains { FocusLogic.answered($0) },
       "a failed or timed-out AX read is doubt, never a no")
 
+// --- Pill state copied (clipboard fallback) ---
+check(PillLayout.accepts(from: "recording", to: "copied") && PillLayout.accepts(from: "transcribing", to: "copied") && PillLayout.accepts(from: "editing", to: "copied"),
+      "a dictation pill turns into Copied in place")
+check(!PillLayout.accepts(from: "copied", to: "done") && !PillLayout.accepts(from: "learned", to: "copied") && !PillLayout.accepts(from: "silent", to: "copied"),
+      "Copied is final, and other pills do not take it")
+check(PillHandoff.ackedStates.contains("copied"), "copied must be seen: the pill acks it, a refusal makes the sender show its own pill")
+check(PillLayout.closeDelay(state: "copied", timeoutMs: 0) == 3 && PillLayout.closeDelay(state: "copied", timeoutMs: 3320) == 3, "Copied holds 3 s")
+check(PillLayout.barAlpha("copied") == 0 && PillLayout.transitionSeconds(to: "copied") == (0.18, 0.18), "the bars fade out in 180 ms")
+check(PillLayout.showsMessage("copied") && !PillLayout.showsMessage("recording") && !PillLayout.showsMessage("learned"), "only Copied replaces bars and label by a message")
+check(PillLayout.copiedTextX(check: 12) == 36 && PillLayout.copiedTextX(check: 0) == 16, "message: check at the 16 pt padding, text 8 after it")
+check(PillLayout.copiedTextWidth(pillWidth: 310, chip: pillChip, check: 12) == 195 && PillLayout.copiedTextWidth(pillWidth: 310, chip: nil, check: 12) == 258,
+      "the text slot ends 12 before the chip, 16 before the pill's end without one")
+check(!PillPocket.shows(state: "copied") && !PillLayout.usesPalette("copied"), "Copied: no pocket, no app colours")
+
 // --- MenuBarLogic ---
 check(menuBarState(pipelineLive: false, wavAge: 0.1) == .idle, "menu bar: no live run is idle")
 check(menuBarState(pipelineLive: true, wavAge: 0.2) == .recording, "menu bar: growing WAV is recording")

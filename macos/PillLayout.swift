@@ -25,6 +25,8 @@ enum PillLayout {
     static let learnedGap: CGFloat = 8    // check to text
     static let learnedChipGap: CGFloat = 14  // text to chip: gap 8 + the chip's 6 (mockup)
     static let learnedMinWidth: CGFloat = 200
+    static let copiedGap: CGFloat = 8      // Copied: check to text
+    static let copiedChipGap: CGFloat = 12 // Copied: text to chip
     /// Room around the drawing for the two shadows (blur 18, y 6): the panel is
     /// this much bigger on every side, the pill itself does not move.
     static let shadowMargin: CGFloat = 30
@@ -59,6 +61,7 @@ enum PillLayout {
         case "transcribing", "editing": return 0.55
         case "silent": return 0.35
         case "cancelled": return 0.30
+        case "copied": return 0
         default: return 1
         }
     }
@@ -72,6 +75,7 @@ enum PillLayout {
         case "error": return (0.24, 0.2)
         case "silent": return (0.24, 0.24)
         case "cancelled": return (0.16, 0.16)
+        case "copied": return (0.18, 0.18)
         default: return (0, 0)
         }
     }
@@ -81,7 +85,7 @@ enum PillLayout {
         switch state {
         case "silent", "error": return 2400
         case "cancelled": return 900
-        case "learned": return 3000
+        case "learned", "copied": return 3000
         default: return nil
         }
     }
@@ -96,7 +100,7 @@ enum PillLayout {
     /// Pills that a later stage of their own dictation may update.
     static let updatableStates: Set<String> = ["recording", "transcribing", "editing"]
     /// What such a pill can turn into, in place.
-    static let followStates: Set<String> = ["transcribing", "editing", "done", "silent", "error", "cancelled"]
+    static let followStates: Set<String> = ["transcribing", "editing", "done", "silent", "error", "cancelled", "copied"]
 
     static func accepts(from: String, to: String) -> Bool {
         updatableStates.contains(from) && followStates.contains(to)
@@ -121,6 +125,18 @@ enum PillLayout {
     /// pill sits topInset below its top edge.
     static func pillPoint(screen: CGPoint, panelFrame: CGRect, topInset: CGFloat) -> CGPoint {
         CGPoint(x: screen.x - panelFrame.minX - shadowMargin, y: panelFrame.maxY - topInset - screen.y)
+    }
+
+    /// Copied (clipboard fallback): a check and a message in place of the bars
+    /// and the label.
+    static func showsMessage(_ state: String) -> Bool { state == "copied" }
+
+    /// The message text: after the check (8 pt gap), at the 16 pt padding.
+    static func copiedTextX(check: CGFloat) -> CGFloat { padLeft + (check > 0 ? check + copiedGap : 0) }
+
+    /// The text slot: up to 12 before the chip, or 16 before the pill's end.
+    static func copiedTextWidth(pillWidth: CGFloat, chip: CGRect?, check: CGFloat) -> CGFloat {
+        (chip.map { $0.minX - copiedChipGap } ?? pillWidth - padLeft) - copiedTextX(check: check)
     }
 
     /// States that take the frontmost app's colours.
@@ -271,7 +287,7 @@ struct PillTween {
 /// for the final states the pill answers "STATE 1|0" in xhisper-notify.ack so
 /// the sender can show its own pill when the one on screen cannot take it.
 enum PillHandoff {
-    static let ackedStates: Set<String> = ["silent", "error", "cancelled"]
+    static let ackedStates: Set<String> = ["silent", "error", "cancelled", "copied"]
 
     static func encode(state: String, timeoutMs: Int) -> String {
         timeoutMs > 0 ? "\(state) \(timeoutMs)" : state

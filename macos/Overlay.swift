@@ -21,17 +21,17 @@ private let learnedWordFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
 private let stateLabels = ["recording": "Recording", "transcribing": "Transcribing", "editing": "Editing",
                            "done": "Done", "silent": "No sound", "error": "Failed",
-                           "cancelled": "Cancelled", "learned": "Learned"]
+                           "cancelled": "Cancelled", "learned": "Learned", "copied": "Copied. Paste it anywhere"]
 /// Fresh pills that carry the History chip (one updated in place keeps the
 /// chip it had while recording).
-private let historyStates: Set<String> = ["recording", "silent", "error", "cancelled"]
+private let historyStates: Set<String> = ["recording", "silent", "error", "cancelled", "copied"]
 /// States that update the pill already on screen instead of replacing it: one
 /// pill per dictation, no new slide-in for every stage (user, 2026-10-14: "too
 /// many pop-ups"; a pill that shrank into a second look was not liked either).
 /// The recording pill keeps its size, place and History chip; its text and bars
 /// change. done just lets it go — no Done pill. learned still replaces it, and
-/// silent/error/cancelled do when no dictation pill is there to take them.
-let inPlaceStates: Set<String> = ["transcribing", "editing", "done", "silent", "error", "cancelled"]
+/// silent/error/cancelled/copied do when no dictation pill is there to take them.
+let inPlaceStates: Set<String> = ["transcribing", "editing", "done", "silent", "error", "cancelled", "copied"]
 private let env = ProcessInfo.processInfo.environment
 
 private func hasHistory() -> Bool {
@@ -131,6 +131,8 @@ final class Pill {
     var label: PillLabel
     var oldLabel: PillLabel?
     var labelStart = -1.0
+    /// Copied (clipboard fallback): the check and message's opacity, 0...1.
+    var message: PillTween
 
     var meter = LevelMeter(bars: PillLayout.barCount)
     var live = false  // true once the recording yields audio
@@ -178,10 +180,10 @@ final class Pill {
     var timer: Timer?
 
     var isLeaving: Bool { phase.isLeaving }
-    /// No sound / Failed / Learned wait for the pointer to leave. A dictation
-    /// pill goes at once (the user's attention is on the pasted text), and so
-    /// does Cancelled: a quiet acknowledgement of Escape.
-    var holdsUnderPointer: Bool { ["silent", "error", "learned"].contains(state) && !unlearned }
+    /// No sound / Failed / Learned / Copied wait for the pointer to leave. A
+    /// dictation pill goes at once (the user's attention is on the pasted
+    /// text), and so does Cancelled: a quiet acknowledgement of Escape.
+    var holdsUnderPointer: Bool { ["silent", "error", "learned", "copied"].contains(state) && !unlearned }
 
     init(state: String, label custom: String?, unlearn: [String]) {
         self.state = state
@@ -193,8 +195,11 @@ final class Pill {
         chipLabel = chipText
         showChip = learned ? !unlearn.isEmpty : historyStates.contains(state) && hasHistory()
         wavPath = env["XHISPER_RECORDING"] ?? Runtime.path("xhisper.wav")
-        label = PillLabel(text: custom ?? stateLabels[state] ?? state,
+        // Copied draws its message instead of the label: the label slot is empty.
+        let message = PillLayout.showsMessage(state)
+        label = PillLabel(text: message ? "" : custom ?? stateLabels[state] ?? state,
                           dots: state == "transcribing" || state == "editing", alpha: PillLayout.labelAlpha(state))
+        self.message = PillTween(message ? 1 : 0)
         barAlpha = PillTween(Double(PillLayout.barAlpha(state)))
         coralMix = PillTween(state == "error" ? 1 : 0)
         chip = PillTween(chipFill.rest)
@@ -299,7 +304,16 @@ final class Pill {
         coralMix = coralMix.retarget(next == "error" ? 1 : 0, at: t, duration: seconds.alpha)
         paletteMix = paletteMix.retarget(colorsOn && PillLayout.usesPalette(next) ? 1 : 0, at: t, duration: seconds.alpha)
         state = next
-        setLabel(PillLabel(text: stateLabels[next] ?? next, dots: wave.contains(next), alpha: PillLayout.labelAlpha(next)), at: t)
+        let showsMessage = PillLayout.showsMessage(next)
+        setLabel(PillLabel(text: showsMessage ? "" : stateLabels[next] ?? next, dots: wave.contains(next), alpha: PillLayout.labelAlpha(next)), at: t)
+        if showsMessage {
+            // Copied: the check and message fade in as the old word fades out;
+            // the pocket sinks with its icon (the text did not land in that app).
+            message = message.retarget(1, at: t, duration: PillMotion.labelSeconds)
+            if iconOn {
+                pocket = reduceMotion ? PillTween(0) : pocket.retarget(0, at: t, duration: PillMotion.pocketSinkSeconds, curve: .in)
+            }
+        }
         if let delay = PillLayout.closeDelay(state: next, timeoutMs: timeoutMs) { scheduleClose(after: delay) }
         view.needsDisplay = true
         return true
@@ -364,7 +378,8 @@ final class Pill {
     /// Look at the frontmost app: at once, then every appPollSeconds while the
     /// dictation runs (a final state looks once).
     func followApp(at t: Double) {
-        guard iconOn || colorsOn else { return }
+        // Copied never looks again: its pocket is sinking, its colours gone.
+        guard iconOn || colorsOn, !PillLayout.showsMessage(state) else { return }
         if lastAppLook > -Double.infinity {
             guard t - lastAppLook >= PillMotion.appPollSeconds, PillLayout.updatableStates.contains(state),
                   !isLeaving else { return }
@@ -624,7 +639,11 @@ final class Pill {
             cg.strokePath()
         }
 
-        if learned { drawNotice(cg, cy: cy) } else { drawBars(cg, t, cy: cy); drawLabels(t, cy: cy) }
+        if learned { drawNotice(cg, cy: cy) } else {
+            drawBars(cg, t, cy: cy)
+            drawLabels(t, cy: cy)
+            drawMessage(t, cy: cy)
+        }
 
         if showChip {
             cg.addPath(capsule(chipRect))
@@ -715,6 +734,31 @@ final class Pill {
         }
     }
 
+    /// Copied: the check at the 16 pt padding and the message after it, in the
+    /// label's font and ink, rising 4 pt as they fade in (none under Reduce
+    /// Motion); the text is cut with an ellipsis before the chip.
+    private func drawMessage(_ t: Double, cy: CGFloat) {
+        let fade = CGFloat(message.value(at: t))
+        guard fade > 0 else { return }
+        let dy = reduceMotion ? 0 : PillMotion.labelLift * (1 - fade)
+        let checkW = checkImage.map { $0.size.width } ?? 0
+        if let check = checkImage {
+            let r = NSRect(x: PillLayout.padLeft, y: (cy - check.size.height / 2).rounded() + dy,
+                           width: check.size.width, height: check.size.height)
+            check.draw(in: r, from: .zero, operation: .sourceOver, fraction: fade, respectFlipped: true, hints: nil)
+        }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: labelFont, .paragraphStyle: style,
+            .foregroundColor: srgb(inkLabel.r, inkLabel.g, inkLabel.b, PillLayout.labelAlpha("copied") * fade)]
+        let text = (stateLabels["copied"] ?? "Copied") as NSString
+        let height = text.size(withAttributes: attrs).height
+        let slot = PillLayout.copiedTextWidth(pillWidth: pillWidth, chip: showChip ? chipRect : nil, check: checkW)
+        text.draw(in: NSRect(x: PillLayout.copiedTextX(check: checkW), y: cy - height / 2 + dy, width: slot, height: height),
+                  withAttributes: attrs)
+    }
+
     /// "Learned" regular + the words semibold (", " between them).
     static func noticeText(_ notice: String) -> NSAttributedString {
         let plain: [NSAttributedString.Key: Any] = [.font: learnedFont, .foregroundColor: srgb(inkLabel.r, inkLabel.g, inkLabel.b, 0.9)]
@@ -762,7 +806,7 @@ enum Overlay {
 
     static func main(_ args: [String]) -> Int32 {
         guard let state = args.first else {
-            FileHandle.standardError.write(Data("usage: Xhisper notify <state> [--timeout MS] [--label TEXT] [--unlearn WORD,...] [--snapshot FILE [--app BUNDLE_ID]]\nstates: recording, transcribing, editing, done, silent, error, cancelled, learned, hide\n".utf8))
+            FileHandle.standardError.write(Data("usage: Xhisper notify <state> [--timeout MS] [--label TEXT] [--unlearn WORD,...] [--snapshot FILE [--app BUNDLE_ID]]\nstates: recording, transcribing, editing, done, silent, error, cancelled, copied, learned, hide\n".utf8))
             return 1
         }
         func value(_ flag: String) -> String? {
