@@ -131,6 +131,13 @@ class Pocket(unittest.TestCase):
         self.assertTrue(uses("recording") and uses("transcribing") and uses("editing"))
         self.assertFalse(uses("error") or uses("silent") or uses("cancelled"))
 
+    def test_late_look(self):
+        # A look that lands after done / copied must not raise the pocket again.
+        takes = notify.takes_app_look
+        self.assertTrue(takes("recording", "shown") and takes("editing", "shown"))
+        self.assertFalse(takes("transcribing", "sinking") or takes("error", "closing"))
+        self.assertFalse(takes("copied", "shown") or takes("recording", "launching"))
+
     def test_next_app(self):
         own = notify.is_own_app
         nxt = lambda cur, front: notify.next_app(cur, front)

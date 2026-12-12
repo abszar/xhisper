@@ -435,6 +435,13 @@ def pocket_shows(state):
     return state not in ("learned", "copied")
 
 
+def takes_app_look(state, phase):
+    """An icon look that comes back from its thread is applied only while the
+    pill stands: one landing during the sink or the exit, or on a Copied pill,
+    would raise the pocket again."""
+    return phase == "shown" and state != "copied"
+
+
 def uses_palette(state):
     return state in UPDATABLE_STATES
 
@@ -1236,7 +1243,7 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         if look is not None:
             self.app_cache[cls] = look
         nxt = next_app(self.app_id, cls)
-        if nxt is not None and nxt in self.app_cache:
+        if nxt is not None and nxt in self.app_cache and takes_app_look(self.state, self.phase):
             self.set_app(nxt, time.monotonic(), animated=True)
         return False
 
