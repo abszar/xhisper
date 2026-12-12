@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""xhisper-history: the last dictations, newest first.
+"""xhisper-history: the History | Stats window.
 
-Each row has Edit, Copy and, when a text field had the focus as the window
-opened, Paste (into that field). Edit fixes a dictation in place; the words
-you corrected are learned (xhisper-learn diff) so Whisper and auto-edit spell
-them right next time.
+History: the last dictations in two panes, a list on the left (newest first,
+grouped by day, one line each) and the selected one in full on the right,
+with Copy and Edit, plus Paste when a text field had the focus as the window
+opened. Edit fixes a dictation in place; the words you corrected are learned
+(xhisper-learn diff) so Whisper and auto-edit spell them right next time.
+Stats: how much was dictated, where, and what xhisper did, from stats.jsonl
+(counts only, never any text). Tab flips between the two.
 
-Opened by `xhisper --history`, by the History chip on the overlay pill, or by
-a double tap of the xhisper-hotkey combo. Reads $XHISPER_HISTORY_FILE (JSON
-lines written by xhisper.sh, already trimmed to history-size). Only one
-window exists at a time: a second launch raises it.
+Opened on History by `xhisper --history`, by the History chip on the overlay
+pill, or by a double tap of the xhisper-hotkey combo; on Stats by `xhisper
+--stats` (`xhisper-history --stats`) and the tray's Stats item. Only one
+window exists at a time: a second launch raises it on the tab it asks for.
 
-Look and motion follow design A (macos/History.swift, HistoryLayout.swift),
-the same numbers in logical pixels. The dictated text never goes to argv or
-to the log.
+Look and motion follow the macOS window (macos/History.swift, HistoryList,
+HistoryDetail, StatsView; the logic of HistoryStore, HistoryLayout,
+StatsStore, StatsSummary, StatsFormat and Config is ported below, with the
+same test vectors in tests/test_history.py), the same numbers in logical
+pixels. The dictated text never goes to argv or to the log.
 """
 
 import collections
 import json
+import math
 import os
 import re
 import shutil
@@ -25,7 +31,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 IS_WAYLAND = os.environ.get('XDG_SESSION_TYPE') == 'wayland'
 
@@ -36,16 +42,14 @@ def runtime_dir():
         os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "xhisper")
 
 
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "xhisper")
 RUNTIME_DIR = runtime_dir()
 PID_FILE = os.path.join(RUNTIME_DIR, "xhisper-history.pid")
 PIPELINE_PID_FILE = os.path.join(RUNTIME_DIR, "xhisper.pid")
 LOG_FILE = os.path.join(RUNTIME_DIR, "xhisper.log")
-HISTORY_FILE = os.environ.get("XHISPER_HISTORY_FILE") or os.path.join(
-    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-    "xhisper", "history.jsonl")
-CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "xhisper")
-SIZE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-                         "xhisper", "history-window.json")
+HISTORY_FILE = os.environ.get("XHISPER_HISTORY_FILE") or os.path.join(STATE_DIR, "history.jsonl")
+STATS_FILE = os.environ.get("XHISPER_STATS_FILE") or os.path.join(STATE_DIR, "stats.jsonl")
+SIZE_FILE = os.path.join(STATE_DIR, "history-window.json")
 
 
 def sibling(name):
@@ -107,7 +111,8 @@ LAUNCH_TARGET = active_window() if __name__ == "__main__" else None
 try:
     import gi
     gi.require_version('Gtk', '3.0')
-    from gi.repository import Gtk, Gdk, GLib, Gio, Pango
+    gi.require_version('PangoCairo', '1.0')
+    from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Gio, Pango, PangoCairo
     import cairo
 except (ImportError, ValueError):
     print("xhisper-history: PyGObject (GTK 3) is required", file=sys.stderr)
@@ -117,6 +122,73 @@ try:
     from gi.repository import GdkX11
 except (ImportError, ValueError):
     GdkX11 = None
+
+
+# ----- xhisperrc (macos/Config.swift) ------------------------------------------
+
+def load_learn():
+    """xhisper-learn (the sibling file, else the one on PATH) as a module, for
+    its xhisperrc reader: one implementation of xhisper.sh's
+    clean_config_value rule for both programs. Importing it runs nothing
+    (constants, stdlib imports and functions; AT-SPI is imported inside the
+    functions that need it). None when it cannot be found."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "xhisper-learn"), shutil.which("xhisper-learn")):
+        if not path or not os.path.isfile(path):
+            continue
+        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ in bin dirs
+        try:
+            loader = importlib.machinery.SourceFileLoader("xhisper_learn", path)
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("xhisper_learn", loader))
+            loader.exec_module(module)
+            return module
+        except Exception:
+            continue
+        finally:
+            sys.dont_write_bytecode = keep
+    return None
+
+
+LEARN = load_learn()
+
+
+def config_value(key, default=None):
+    """One `key : value` from xhisperrc, read exactly as xhisper.sh reads it
+    (xhisper-learn's config_value: comment lines skipped, a quoted value up
+    to its closing quote, else cut at whitespace + '#', the last line for
+    the key wins); `default` when the key never appears."""
+    return LEARN.config_value(key, default) if LEARN is not None else default
+
+
+def whole_number(value):
+    """A value as bash's `[ "$v" -gt 0 ]` reads it: optional sign, ASCII
+    digits; None for anything else (empty, "5.0", "lots")."""
+    return int(value) if value is not None and re.fullmatch(r"[+-]?[0-9]+", value) else None
+
+
+def history_size():
+    """history-size as xhisper.sh uses it: 20 when the key is absent, else its
+    number; empty or not a number counts as 0. 0 or less means history off."""
+    value = config_value("history-size")
+    if value is None:
+        return 20
+    n = whole_number(value)
+    return n if n is not None else 0
+
+
+def typing_wpm():
+    """typing-wpm (the Stats sub line's typing speed): a positive whole
+    number, else 40."""
+    n = whole_number(config_value("typing-wpm"))
+    return n if n is not None and n > 0 else 40
+
+
+def stats_enabled():
+    """`stats`: on when absent, empty or true, off for any other value
+    (xhisper.sh, xhisper-learn)."""
+    return (config_value("stats", "true") or "true") == "true"
 
 
 def ui_scale():
@@ -138,7 +210,844 @@ def ui_scale():
     return max(1.0, min(3.0, dpi / 96)) if dpi > 0 else 1.0
 
 
-# ----- Design tokens (macos/History.swift HistoryStyle, A9 §2-3) -------------
+# ----- The history file (macos/HistoryStore.swift) ---------------------------
+
+Entry = collections.namedtuple("Entry", "time text app")
+Entry.__new__.__defaults__ = ("",)
+Entry.__doc__ = """One history line: its stamp, the dictated text and the app's
+window class ("" on old lines or when unknown). Equal entries are the same
+line: an edit is matched on all three."""
+
+
+def parse_line(line):
+    """An Entry, or None for a line that is not one (bad JSON, no text)."""
+    try:
+        item = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"]:
+        return None
+    app = item.get("app")
+    return Entry(str(item.get("time") or ""), item["text"], app if isinstance(app, str) else "")
+
+
+def load_entries(path=None):
+    """Newest first."""
+    entries = []
+    try:
+        with open(path or HISTORY_FILE, encoding="utf-8") as f:
+            for line in f:
+                entry = parse_line(line)
+                if entry is not None:
+                    entries.append(entry)
+    except (OSError, ValueError):
+        pass
+    return list(reversed(entries))
+
+
+def encode_entry(stamp, text):
+    """Same shape as xhisper.sh's `jq -c` line: {"time":...,"text":...}."""
+    return json.dumps({"time": stamp, "text": text}, ensure_ascii=False, separators=(",", ":"))
+
+
+def update_history(entry, new_text, path=None, attempts=3):
+    """Replace one entry's text in place (matched on time, text and app):
+    every other key of its line is kept as it was (app included), only
+    `text` changes. Temp file created 0600, then renamed over the history.
+    False on failure."""
+    path = path or HISTORY_FILE
+    try:
+        with open(path, encoding="utf-8") as f:
+            original = f.read()
+    except (OSError, ValueError):
+        return False
+    lines = original.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if parse_line(lines[i]) == entry:
+            item = json.loads(lines[i])
+            item["text"] = new_text
+            lines[i] = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            break
+    else:
+        return False
+    # Not xhisper.sh's "$HISTORY_FILE.tmp": both may write at once.
+    tmp = "%s.edit.%d" % (path, os.getpid())
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        os.chmod(tmp, 0o600)
+        # A dictation may have been appended meanwhile (the window stays open
+        # while one runs): start over rather than drop it.
+        with open(path, encoding="utf-8") as f:
+            if f.read() != original:
+                os.unlink(tmp)
+                return update_history(entry, new_text, path, attempts - 1) if attempts > 1 else False
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+# Times (spec "History tab"): 24 h HH:MM, English names whatever the locale
+# (GTK sets the process locale, so never strftime's %a / %b). A stamp in the
+# future (clock skew) is "now".
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December")
+
+
+def stamp_date(stamp):
+    """A history / stats stamp (`%Y-%m-%dT%H:%M:%S%z`), None when unreadable."""
+    try:
+        return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z")
+    except (TypeError, ValueError):
+        return None
+
+
+def local(when, tz=None):
+    """`when` in the display zone: `tz` (the tests), else the system's."""
+    return when.astimezone(tz) if tz is not None else when.astimezone()
+
+
+def current(now=None):
+    return now if now is not None else datetime.now(timezone.utc)
+
+
+def _relative(age, units):
+    """The relative label under 6 h: `units` = (under 1 min, minutes, hours)."""
+    if age < 60:
+        return units[0]
+    if age < 3600:
+        return "%d %s" % (int(age // 60), units[1])
+    if age < 6 * 3600:
+        return "%d %s" % (int(age // 3600), units[2])
+    return None
+
+
+def _days_ago(when, now, tz):
+    """0 today (or in the future), 1 yesterday, else 2."""
+    day, today = local(when, tz).date(), local(now, tz).date()
+    if when >= now or day == today:
+        return 0
+    return 1 if day == today - timedelta(days=1) else 2
+
+
+def short_time(stamp, now=None, tz=None):
+    """A list row's time: "now" under 1 min, "N min" under 60 min, "N h" under
+    6 h, then "HH:MM". An unparsable stamp reads ""."""
+    when = stamp_date(stamp)
+    if when is None:
+        return ""
+    now = current(now)
+    return _relative((now - when).total_seconds(), ("now", "min", "h")) or local(when, tz).strftime("%H:%M")
+
+
+def long_time(stamp, now=None, tz=None):
+    """The right pane's time: "Just now", "N min ago", "N h ago" under 6 h
+    (also across midnight), then "Today, 09:14", "Yesterday, 18:40",
+    "Tue 8 Dec, 16:27". An unparsable stamp is returned as is."""
+    when = stamp_date(stamp)
+    if when is None:
+        return stamp or ""
+    now = current(now)
+    rel = _relative((now - when).total_seconds(), ("Just now", "min ago", "h ago"))
+    if rel:
+        return rel
+    there = local(when, tz)
+    clock = there.strftime("%H:%M")
+    ago = _days_ago(when, now, tz)
+    if ago == 0:
+        return "Today, " + clock
+    if ago == 1:
+        return "Yesterday, " + clock
+    return "%s %d %s, %s" % (WEEKDAYS[there.weekday()][:3], there.day, MONTHS[there.month - 1][:3], clock)
+
+
+def day_label(stamp, now=None, tz=None):
+    """A list group's label: "Today", "Yesterday", then "Tuesday 8 December".
+    A stamp in the future counts as today; an unparsable stamp reads ""."""
+    when = stamp_date(stamp)
+    if when is None:
+        return ""
+    ago = _days_ago(when, current(now), tz)
+    if ago == 0:
+        return "Today"
+    if ago == 1:
+        return "Yesterday"
+    there = local(when, tz)
+    return "%s %d %s" % (WEEKDAYS[there.weekday()], there.day, MONTHS[there.month - 1])
+
+
+def first_line(text, limit=200):
+    """A list row's text: the first non-empty line, trimmed, cut at `limit`
+    characters."""
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return line[:limit]
+    return ""
+
+
+def word_count(text):
+    """Words as xhisper.sh counts them for stats.jsonl: tokens split on
+    space, tab and newline (awk's), other than a lone "-", "*" or "•"."""
+    return sum(1 for w in re.split(r"[ \t\n]+", text) if w and w not in ("-", "*", "•"))
+
+
+def words_label(n):
+    return "1 word" if n == 1 else "%d words" % n
+
+
+def fallback_app_name(app_id):
+    """The name shown for an app that gives none (no desktop file): the last
+    non-empty part of its id, split at dots and commas
+    ("google-chrome,Google-chrome" -> "Google-chrome", "com.example.gone" ->
+    "gone"). The one rule, for History and Stats alike."""
+    parts = [p for p in re.split(r"[.,]", app_id or "") if p]
+    return parts[-1] if parts else (app_id or "")
+
+
+def display_lines(text):
+    """(bullet, text) per line: "- ", "* ", "• " become "•", "N. " keeps its
+    number. Display only: Copy and Paste use the raw stored text."""
+    out = []
+    for line in text.split("\n"):
+        for marker in ("- ", "* ", "• "):
+            if line.startswith(marker):
+                out.append(("•", line[len(marker):]))
+                break
+        else:
+            m = re.match(r"([0-9]+)\. ", line)
+            out.append((m.group(1) + ".", line[m.end():]) if m else (None, line))
+    return out
+
+
+RTL_RANGES = ((0x0590, 0x08FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF), (0x10800, 0x10FFF), (0x1E800, 0x1EFFF))
+
+
+def is_rtl(text):
+    """Right to left when the first strong (alphabetic) character is, like
+    CSS dir="auto"."""
+    for ch in text:
+        if ch.isalpha():
+            code = ord(ch)
+            return any(lo <= code <= hi for lo, hi in RTL_RANGES)
+    return False
+
+
+def word_ranges(words, text):
+    """Every whole-word occurrence of `words` in `text` as (start, end)
+    character offsets (the learned-word highlight): no letter or digit on
+    either side, case-sensitive."""
+    out = []
+    for w in set(words):
+        if not w:
+            continue
+        start = 0
+        while True:
+            i = text.find(w, start)
+            if i < 0:
+                break
+            end = i + len(w)
+            if not (i > 0 and text[i - 1].isalnum()) and not (end < len(text) and text[end].isalnum()):
+                out.append((i, end))
+            start = i + max(1, len(w))
+    return sorted(out)
+
+
+# ----- Window logic (macos/HistoryLayout.swift) -------------------------------
+
+DEFAULT_SIZE = (720, 500)
+MIN_SIZE = (600, 360)
+LIST_WIDTH, LIST_PADDING, ROW_HEIGHT, ROW_RADIUS, ROW_ICON, ROW_GAP = 274, 8, 34, 9, 18, 9
+DETAIL_PADDING = (16, 20, 14)    # top, sides, bottom
+ACTION_HEIGHT = 26
+DETAIL_FONT, DETAIL_LINE = 14, 22.4
+
+
+def restored_size(saved):
+    """The size to open at from the saved one (design units): none, or one
+    narrower or lower than the minimum (the one-pane window's 440 x 520),
+    opens at the default."""
+    if not saved or saved[0] < MIN_SIZE[0] or saved[1] < MIN_SIZE[1]:
+        return DEFAULT_SIZE
+    return (saved[0], saved[1])
+
+
+def row_fill(selected, hovered):
+    """A list row's background (white alpha): selected 0.09, hovered 0.04."""
+    return 0.09 if selected else 0.04 if hovered else 0.0
+
+
+def move_target(index, delta, count):
+    """↑ / ↓: the selection moves by `delta` rows and stops at either end."""
+    return max(0, min(count - 1, index + delta)) if count > 0 else 0
+
+
+def arrival(shown, file):
+    """What a change of the history file does to the shown list: ("same",),
+    ("insert", count, keep) for new dictations on top (the oldest trimmed
+    off the end), or ("rebuild",) for anything else."""
+    if shown == file:
+        return ("same",)
+    if not shown or not file:
+        return ("rebuild",)
+    for k in range(len(file)):
+        keep = len(file) - k
+        if keep > len(shown):
+            continue
+        if file[k:] == shown[:keep] and not any(e in shown for e in file[:k]):
+            return ("insert", k, keep)
+    return ("rebuild",)
+
+
+def target_after_arrival(target, inserted, keep, pinned=False):
+    """The selection after `inserted` rows land on top (keeping `keep` old
+    rows): it stays on its entry when moved off the newest (or `pinned`: an
+    edit just closed on it) and the entry is still shown, else the newest."""
+    return target + inserted if (target > 0 or pinned) and target < keep else 0
+
+
+def new_chip_label(count):
+    return "%d new" % count
+
+
+def arrival_motion(tab_visible, scrolled):
+    """(animated, chip): at the top of a visible list the rows slide in;
+    scrolled down they land without motion and the chip counts them; behind
+    the other tab, neither."""
+    if not tab_visible:
+        return (False, False)
+    return (not scrolled, scrolled)
+
+
+def list_items(entries, now=None, tz=None):
+    """Entries (newest first) with a day label wherever the day differs from
+    the row above: [("day", label) | ("entry", index)]. A row whose stamp
+    cannot be read joins the group above; a future stamp counts as today."""
+    items, current_label = [], None
+    for i, entry in enumerate(entries):
+        label_ = day_label(entry.time, now, tz)
+        if label_ and label_ != current_label:
+            items.append(("day", label_))
+            current_label = label_
+        items.append(("entry", i))
+    return items
+
+
+def kept_positions(items, keep):
+    """The positions in `items` still shown after an arrival that keeps the
+    first `keep` entries: entries past it go, and so does a day label left
+    with no entry under it."""
+    out, pending = [], None
+    for n, (kind, value) in enumerate(items):
+        if kind == "day":
+            pending = n
+        elif value < keep:
+            if pending is not None:
+                out.append(pending)
+                pending = None
+            out.append(n)
+    return out
+
+
+def arrival_splice(kept, next_items, count):
+    """(insert, at): inserting `insert` at position `at` of `kept` (the items
+    still shown, their entries already shifted by `count`) gives
+    `next_items`; `at` is 1 when the new rows join the group of the first
+    label already shown. None when they do not line up (the day changed
+    meanwhile): rebuild instead."""
+    p = 0
+    if count > 0:
+        if ("entry", count - 1) not in next_items:
+            return None
+        p = next_items.index(("entry", count - 1)) + 1
+    rest = next_items[p:]
+    if rest == kept:
+        return (next_items[:p], 0)
+    if kept and kept[0][0] == "day" and p > 0 and next_items[0] == kept[0] and rest == kept[1:]:
+        return (next_items[1:p], 1)
+    return None
+
+
+def selection_after_rebuild(selected, was_index, file, pinned=False):
+    """The selected index after the list is rebuilt from `file`: on the
+    newest it goes to the new newest; moved to an older entry it stays on
+    that entry (also on the newest when `pinned`: an edit just closed on
+    it); an entry no longer in the file falls back to the newest."""
+    if selected is None or not file or not (was_index > 0 or pinned):
+        return 0
+    return file.index(selected) if selected in file else 0
+
+
+def kept_label(count, size):
+    """The footer's right text: "N of {history-size} kept", "N kept" past the
+    size, "History is off" at history-size 0 or less."""
+    if size <= 0:
+        return "History is off"
+    return "%d kept" % count if count > size else "%d of %d kept" % (count, size)
+
+
+def empty_body(size):
+    """The empty state's line, with the real history-size."""
+    if size <= 0:
+        return "History is off (history-size : 0 in xhisperrc)."
+    kept = "Your last dictation" if size == 1 else "Your last %d dictations" % size
+    return "Hold your dictation hotkey and speak. %s will show up here." % kept
+
+
+def footer_hints(tab, editing, empty, paste_target):
+    """The footer's key hints, per tab (spec "Footer")."""
+    if tab == "stats":
+        return [("⇥", "History"), ("esc", "Close")]
+    if editing:
+        return [("↩", "Save"), ("⇧↩", "New line"), ("esc", "Cancel")]
+    if empty:
+        return [("⇥", "Stats"), ("esc", "Close")]
+    return [("↑↓", "Move"), ("↩", "Paste" if paste_target else "Copy"), ("⇥", "Stats"), ("esc", "Close")]
+
+
+def footer_text(tab, count, size):
+    return "Counts only, never your text" if tab == "stats" else kept_label(count, size)
+
+
+def rebuild_actions(empty, paste_changed, entry_changed, copied_showing):
+    """Whether the right pane rebuilds its buttons: the first time, for
+    another paste app, or when another entry shows while a Copied morph runs
+    (the check belongs to the entry that was copied)."""
+    return empty or paste_changed or (entry_changed and copied_showing)
+
+
+def initial_tab(args):
+    """`--stats` opens on Stats; anything else on History."""
+    return "stats" if "--stats" in args else "history"
+
+
+def after_tab_key(tab, editing):
+    """Tab and ⇧Tab flip between the two, not while editing."""
+    if editing:
+        return tab
+    return "stats" if tab == "history" else "history"
+
+
+def after_raise(tab, asked, editing):
+    """A second launch asks for a tab: the window switches to it, unless an
+    edit is open."""
+    return tab if editing else asked
+
+
+TOAST_HOLDS = {"saved": 1.8, "unlearned": 1.8, "learned": 3.5, "failed": 6}
+
+
+# ----- stats.jsonl (macos/StatsStore.swift, StatsSummary.swift) --------------
+
+STATS_EVENTS = ("dictation", "learned", "unlearned")
+OUTCOMES = ("pasted", "copied", "silent", "cancelled", "failed")
+DELIVERED = ("pasted", "copied")  # reached the user: counts in words, time and shares
+INT_MAX = 2 ** 63 - 1
+
+StatsLine = collections.namedtuple("StatsLine", "date event outcome seconds words raw_words app language "
+                                                "stop_to_paste count")
+
+
+def _number(v):
+    """A finite JSON number >= 0; None for null, a boolean, a string, a negative."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        d = float(v)
+    except OverflowError:
+        return None
+    return d if math.isfinite(d) and d >= 0 else None
+
+
+def _integer(v):
+    """A whole number >= 0 that fits an Int, else 0."""
+    d = _number(v)
+    if d is None:
+        return 0
+    if isinstance(v, int):
+        return v if v <= INT_MAX else 0
+    return int(d) if d.is_integer() and d <= INT_MAX else 0
+
+
+def parse_stats_line(line):
+    """A StatsLine, or None: not a JSON object, no readable time, unknown
+    event, or a dictation with no known outcome. Only the keys below are
+    read (no text exists); a field of the wrong type reads as 0 or ""."""
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("time"), str):
+        return None
+    when = stamp_date(obj["time"])
+    event = obj.get("event")
+    if when is None or event not in STATS_EVENTS:
+        return None
+    outcome = None
+    if event == "dictation":
+        outcome = obj.get("outcome")
+        if outcome not in OUTCOMES:
+            return None
+    app, language = obj.get("app"), obj.get("language")
+    return StatsLine(when, event, outcome, _number(obj.get("seconds")) or 0.0, _integer(obj.get("words")),
+                     _integer(obj.get("raw_words")), app if isinstance(app, str) else "",
+                     language.lower() if isinstance(language, str) else "",
+                     _number(obj.get("stop_to_paste")), _integer(obj.get("count")))
+
+
+def load_stats(path=None):
+    """File order; nothing when the file cannot be read."""
+    out = []
+    try:
+        with open(path or STATS_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line:
+                    parsed = parse_stats_line(line)
+                    if parsed is not None:
+                        out.append(parsed)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+RANGES = ("7", "30", "all")
+RANGE_TITLES = {"7": "7 days", "30": "30 days", "all": "All"}
+
+
+class Bucket:
+    """One bar: `days` local calendar days from `start` (a date)."""
+    __slots__ = ("start", "days", "words", "dictations", "seconds")
+
+    def __init__(self, start, days, words=0, dictations=0, seconds=0.0):
+        self.start, self.days, self.words, self.dictations, self.seconds = start, days, words, dictations, seconds
+
+    def __eq__(self, other):
+        return isinstance(other, Bucket) and all(getattr(self, k) == getattr(other, k) for k in self.__slots__)
+
+    def __repr__(self):
+        return "Bucket(%s, %d, %d words, %d)" % (self.start, self.days, self.words, self.dictations)
+
+
+Share = collections.namedtuple("Share", "key percent")  # key "" is Other
+
+
+class Summary:
+    """The Stats tab's numbers for one range (spec "Stats tab"): day bars
+    (week bars for All), totals over delivered (pasted or copied) lines,
+    what xhisper did. Days are local calendar days, so a 23 or 25 hour day
+    is still one bar. Cancelled lines are recorded but never shown; silent
+    and failed lines only count as such."""
+
+    def __init__(self, lines, range_, now=None, tz=None):
+        now = current(now)
+        today = local(now, tz).date()
+
+        def days_back(when):
+            return max(0, (today - local(when, tz).date()).days)
+
+        weeks = 0
+        if range_ == "7":
+            count, days = 7, 1
+        elif range_ == "30":
+            count, days = 30, 1
+        else:
+            span = max((days_back(l.date) for l in lines), default=0) + 1
+            weeks = max(1, (span + 6) // 7)
+            per_bar = max(1, (weeks + 51) // 52)
+            count, days = (weeks + per_bar - 1) // per_bar, 7 * per_bar
+        self.range, self.weeks = range_, weeks
+        self.buckets = [Bucket(today - timedelta(days=(count - i) * days - 1), days) for i in range(count)]
+        self.words = self.dictations = self.trimmed = self.silent = self.failed = 0
+        self.seconds = 0.0
+        learned, stops, app_words, language_words, any_line = 0, [], {}, {}, False
+        for line in lines:
+            index = count - 1 - days_back(line.date) // days
+            if index < 0:
+                continue
+            any_line = True
+            if line.event == "dictation" and line.outcome in DELIVERED:
+                self.words += line.words
+                self.dictations += 1
+                self.seconds += line.seconds
+                self.trimmed += max(0, line.raw_words - line.words)
+                if line.stop_to_paste is not None:
+                    stops.append(line.stop_to_paste)
+                b = self.buckets[index]
+                b.words += line.words
+                b.dictations += 1
+                b.seconds += line.seconds
+                app_words[line.app] = app_words.get(line.app, 0) + line.words
+                # An unknown language is not another language: left out.
+                name = language_name(line.language)
+                if name:
+                    language_words[name] = language_words.get(name, 0) + line.words
+            elif line.event == "dictation" and line.outcome == "silent":
+                self.silent += 1
+            elif line.event == "dictation" and line.outcome == "failed":
+                self.failed += 1
+            elif line.event == "learned":
+                learned += line.count
+            elif line.event == "unlearned":
+                learned -= line.count
+        self.learned = max(0, learned)
+        self.stop_to_paste = median(stops)
+        self.is_empty = not any_line
+        self.apps = shares(app_words, 4)
+        self.languages = shares(language_words, 3)
+
+
+def shares(weights, top):
+    """The `top` heaviest named keys (ties by key), then one Other row ("")
+    for the rest plus the "" weight, left out at 0. Percentages by largest
+    remainder, so they sum to 100 (a tie goes to the row listed first). []
+    when no named key has weight."""
+    named = sorted(((k, v) for k, v in weights.items() if k and v > 0), key=lambda kv: (-kv[1], kv[0]))
+    if not named:
+        return []
+    rows = named[:max(0, top)]
+    other = sum(v for _k, v in named[max(0, top):]) + max(0, weights.get("", 0))
+    if other > 0:
+        rows.append(("", other))
+    total = sum(v for _k, v in rows)
+    percents = [v * 100 // total for _k, v in rows]
+    by_remainder = sorted(range(len(rows)), key=lambda i: (-(rows[i][1] * 100 % total), i))
+    for i in by_remainder[:100 - sum(percents)]:
+        percents[i] += 1
+    return [Share(rows[i][0], percents[i]) for i in range(len(rows))]
+
+
+def median(values):
+    if not values:
+        return None
+    v, mid = sorted(values), len(values) // 2
+    return v[mid] if len(v) % 2 == 1 else (v[mid - 1] + v[mid]) / 2
+
+
+# ----- The Stats tab's words and chart (macos/StatsFormat.swift) ---------------
+
+DASH = "–"
+NBSP = " "
+
+
+def rounded(x):
+    """Swift's .rounded(): halves away from zero (Python's round is to even)."""
+    return math.floor(x + 0.5) if x >= 0 else -math.floor(-x + 0.5)
+
+
+def group_number(n):
+    """12345 -> "12,345" (not the locale's separator: the window is English)."""
+    return "{:,}".format(n)
+
+
+def duration(seconds):
+    """"42 s" under a minute, then "59 min", "1 h 23 min" (rounded to the
+    second, then to the minute, so 59.6 s is "1 min")."""
+    s = rounded(max(0.0, seconds if math.isfinite(seconds) else 0.0))
+    if s < 60:
+        return "%d s" % s
+    m = rounded(s / 60)
+    return "%d min" % m if m < 60 else "%d h %d min" % (m // 60, m % 60)
+
+
+def span(range_, weeks):
+    if range_ == "7":
+        return "the last 7 days"
+    if range_ == "30":
+        return "the last 30 days"
+    return "1 week" if weeks == 1 else "%d weeks" % weeks
+
+
+def headline(words, range_, weeks):
+    """"12,345 words in the last 30 days"; All: "500 words in 26 weeks"."""
+    return "%s %s in %s" % (group_number(words), "word" if words == 1 else "words", span(range_, weeks))
+
+
+def empty_title(range_):
+    return "No stats yet" if range_ == "all" else "Nothing in " + span(range_, 0)
+
+
+def stats_empty_body(stats_on):
+    return ("Dictate something and the counts show up here. Counts only, never your text." if stats_on
+            else "Stats are off (stats : false in xhisperrc).")
+
+
+APPS_TITLE, DID_TITLE, LANGUAGES_TITLE, OTHER_NAME = "Where you dictate", "What xhisper did", "Languages", "Other"
+
+
+def percent_text(p):
+    """"58 %"; a row shown always has some words, so 0 reads "<1 %"."""
+    return "<1 %" if p <= 0 else "%d %%" % p
+
+
+def share_app_name(share, name):
+    """An app row's name: the app's own (`name(key)`), else the last part of
+    its id; "Other" for the Other row."""
+    return OTHER_NAME if not share.key else (name(share.key) or fallback_app_name(share.key))
+
+
+def language_key(share):
+    """The language key under the bar: "English 81 %", "Other 2 %"."""
+    return (share.key or OTHER_NAME) + " " + percent_text(share.percent)
+
+
+def figures(s):
+    """The three figures under the chart: (value, caption)."""
+    return [(group_number(s.dictations), "dictation" if s.dictations == 1 else "dictations"),
+            (words_per_minute(s.words, s.seconds), "words a minute"),
+            (stop_to_paste_text(s.stop_to_paste), "from stop to paste")]
+
+
+def did(trimmed, learned, silent, failed):
+    """"What xhisper did", in reading order for its two columns; [] (the
+    block hidden) when all four are 0."""
+    if not (trimmed or learned or silent or failed):
+        return []
+    return [(group_number(trimmed), "word trimmed" if trimmed == 1 else "words trimmed"),
+            (group_number(learned), "word learned" if learned == 1 else "words learned"),
+            (group_number(silent), "silent take dropped" if silent == 1 else "silent takes dropped"),
+            (group_number(failed), "failed")]
+
+
+def chart_label(s):
+    """The chart for screen readers: "Words per day, the last 30 days: 1,234
+    in total, most 120."."""
+    days = s.buckets[0].days if s.buckets else 1
+    per = "day" if days <= 1 else "week" if days == 7 else "%d weeks" % (days // 7)
+    most = max((b.words for b in s.buckets), default=0)
+    return "Words per %s, %s: %s in total, most %s." % (per, span(s.range, s.weeks), group_number(s.words),
+                                                         group_number(most))
+
+
+def subline(seconds, words, wpm):
+    """Time said, and typing time at `wpm` (<= 0 counts as 40). Durations
+    hold together on a wrap (no-break spaces)."""
+    if words <= 0:
+        return "Nothing pasted in this range."
+    wpm = wpm if wpm > 0 else 40
+
+    def held(s):
+        return duration(s).replace(" ", NBSP)
+    return "Said in %s. Typing them would have taken about %s." % (held(seconds), held(words / wpm * 60))
+
+
+def words_per_minute(words, seconds):
+    """Words ÷ minutes said; "–" with no time."""
+    if not (seconds > 0 and math.isfinite(seconds)):
+        return DASH
+    return group_number(rounded(words / (seconds / 60)))
+
+
+def stop_to_paste_text(s):
+    """The median stop-to-paste: "1.4 s", "–" with none."""
+    return DASH if s is None or not math.isfinite(s) else "%.1f s" % s
+
+
+# Whisper's languages (openai/whisper tokenizer.LANGUAGES): a code (written
+# when `language` is set) and the full name auto-detect answers both read as
+# one language.
+WHISPER_LANGUAGES = dict(pair.split(":") for pair in (
+    "en:english zh:chinese de:german es:spanish ru:russian ko:korean fr:french ja:japanese pt:portuguese "
+    "tr:turkish pl:polish ca:catalan nl:dutch ar:arabic sv:swedish it:italian id:indonesian hi:hindi "
+    "fi:finnish vi:vietnamese he:hebrew uk:ukrainian el:greek ms:malay cs:czech ro:romanian da:danish "
+    "hu:hungarian ta:tamil no:norwegian th:thai ur:urdu hr:croatian bg:bulgarian lt:lithuanian la:latin "
+    "mi:maori ml:malayalam cy:welsh sk:slovak te:telugu fa:persian lv:latvian bn:bengali sr:serbian "
+    "az:azerbaijani sl:slovenian kn:kannada et:estonian mk:macedonian br:breton eu:basque is:icelandic "
+    "hy:armenian ne:nepali mn:mongolian bs:bosnian kk:kazakh sq:albanian sw:swahili gl:galician mr:marathi "
+    "pa:punjabi si:sinhala km:khmer sn:shona yo:yoruba so:somali af:afrikaans oc:occitan ka:georgian "
+    "be:belarusian tg:tajik sd:sindhi gu:gujarati am:amharic yi:yiddish lo:lao uz:uzbek fo:faroese "
+    "ht:haitian_creole ps:pashto tk:turkmen nn:nynorsk mt:maltese sa:sanskrit lb:luxembourgish my:myanmar "
+    "bo:tibetan tl:tagalog mg:malagasy as:assamese tt:tatar haw:hawaiian ln:lingala ha:hausa ba:bashkir "
+    "jw:javanese su:sundanese yue:cantonese").split())
+
+
+def language_name(raw):
+    """One name per language: "en" and "english" both read "English"; ""
+    (unknown) stays ""."""
+    key = (raw or "").strip().lower()
+    if not key:
+        return ""
+    return WHISPER_LANGUAGES.get(key, key).replace("_", " ").title()
+
+
+def bucket_label(b):
+    """The bar's tip title: "Sat 5 Dec", "Week to 11 Dec", "2 weeks to 11 Dec"."""
+    if b.days <= 1:
+        return "%s %d %s" % (WEEKDAYS[b.start.weekday()][:3], b.start.day, MONTHS[b.start.month - 1][:3])
+    end = b.start + timedelta(days=b.days - 1)
+    weeks = b.days // 7
+    return "%s to %d %s" % ("Week" if weeks <= 1 else "%d weeks" % weeks, end.day, MONTHS[end.month - 1][:3])
+
+
+def tip_detail(b):
+    """"1,204 words, 14 dictations", or "nothing dictated"."""
+    if b.dictations <= 0:
+        return "nothing dictated"
+    return "%s %s, %s %s" % (group_number(b.words), "word" if b.words == 1 else "words", group_number(b.dictations),
+                             "dictation" if b.dictations == 1 else "dictations")
+
+
+def axis(buckets, range_):
+    """Under the chart: the first bar's label and "Today"; All: the first
+    bar's month and "This week"."""
+    if not buckets:
+        return ("", "This week" if range_ == "all" else "Today")
+    if range_ == "all":
+        return (MONTHS[buckets[0].start.month - 1], "This week")
+    return (bucket_label(buckets[0]), "Today")
+
+
+# The day waveform (StatsChart): centre-aligned bars, CHART_HEIGHT tall.
+CHART_HEIGHT, CHART_MIN_BAR, CHART_MAX_WIDTH, CHART_MIN_WIDTH = 180, 4, 26, 2
+
+
+def chart_gap(count):
+    """6 up to 26 bars, 4 above."""
+    return 6 if count <= 26 else 4
+
+
+def bar_width(count, width):
+    """The width shared out after the gaps, at most 26, at least 2."""
+    if count <= 0:
+        return 0
+    return min(CHART_MAX_WIDTH, max(CHART_MIN_WIDTH, (width - chart_gap(count) * (count - 1)) / count))
+
+
+def bar_height(words, most, height=CHART_HEIGHT):
+    """Words against the busiest bar; 4 at least (an empty day is a 4 px dot)."""
+    if words <= 0 or most <= 0:
+        return CHART_MIN_BAR
+    return max(CHART_MIN_BAR, height * min(words, most) / most)
+
+
+def bar_opacity(is_last, zero, hovered):
+    """Today and the bar under the pointer full ink; others 0.46; an empty day 0.3."""
+    if is_last or hovered:
+        return 1.0
+    return 0.3 if zero else 0.46
+
+
+def chart_column(x, count, width):
+    """The bar under `x` (a gap belongs to the bar on its left); None outside
+    the bars, which are centred in `width`."""
+    if count <= 0:
+        return None
+    bar, gap = bar_width(count, width), chart_gap(count)
+    total = bar * count + gap * (count - 1)
+    rel = x - (width - total) / 2
+    if rel < 0 or rel >= total:
+        return None
+    return min(count - 1, int(rel // (bar + gap)))
+
+
+# ----- Design tokens (macos/HistoryStyle.swift, A9 §2-3) ---------------------
 
 INK = "#EDE8D9"                         # ink.primary 237,232,217
 INK_LABEL = "rgba(204,199,186,0.90)"
@@ -155,64 +1064,73 @@ def px(n):
     return int(round(n * SCALE))
 
 
+def ink_rgba(alpha):
+    return (237 / 255, 232 / 255, 217 / 255, alpha)
+
+
+LABEL_RGBA = (204 / 255, 199 / 255, 186 / 255, 0.90)
+SECONDARY_RGBA = (204 / 255, 199 / 255, 186 / 255, 0.62)
+
 RADIUS = 19                    # the pill's end radius (design units; px() at use)
 SHADOW = 24                    # room for the window's own shadow (no WM shadow when undecorated)
-DEFAULT_SIZE = (440, 520)
-MIN_SIZE = (360, 260)
 BOTTOM_GAP = 55                # bottom edge on the pill's line
 SCREEN_MARGIN = 12
 HEIGHT_RESERVE = 120
 GRAB = 6                       # resize band inside the card's edges
 CORNER_SPAN = 19
-LINE_HEIGHT = 18
+DIM = 0.40                     # list rows and header controls beside an edit
 
 CSS = """
 #xhisper-history { background: transparent; }
 #xhisper-history * { text-shadow: none; -gtk-icon-shadow: none; outline-width: 0; }
 #xhisper-history label { color: %(ink)s; }
-#xhisper-history .title { font-size: 13px; font-weight: 600; }
 #xhisper-history .sep { background-color: rgba(255,255,255,0.06); min-height: 1px; }
-#xhisper-history .row { border-radius: 11px; padding: 6px 12px 12px 12px;
+#xhisper-history .vsep { background-color: rgba(255,255,255,0.06); min-width: 1px; }
+#xhisper-history .segtrack { background-color: rgba(255,255,255,0.06); border-radius: 12px; padding: 2px; }
+#xhisper-history button.seg { min-height: 20px; padding: 0 10px; border-radius: 10px;
+    background-color: rgba(255,255,255,0); transition: background-color 100ms linear; }
+#xhisper-history button.seg label { font-size: 12px; font-weight: 500; color: %(secondary)s; }
+#xhisper-history button.seg:hover label { color: %(ink)s; }
+#xhisper-history button.seg.selected { background-color: rgba(255,255,255,0.14); }
+#xhisper-history button.seg.selected label { color: %(ink)s; }
+#xhisper-history .daylabel { font-size: 11px; color: %(secondary)s; }
+#xhisper-history .listrow { border-radius: 9px; padding: 0 8px;
     background-color: rgba(255,255,255,0); transition: background-color 100ms cubic-bezier(0.4,0,1,1); }
-#xhisper-history .row.hover { background-color: rgba(255,255,255,0.04);
+#xhisper-history .listrow.hover { background-color: rgba(255,255,255,0.04);
     transition: background-color 100ms cubic-bezier(0.16,1,0.3,1); }
-#xhisper-history .row.target, #xhisper-history .row.editing { background-color: rgba(255,255,255,0.06); }
-#xhisper-history .row.target.hover { background-color: rgba(255,255,255,0.08); }
-#xhisper-history .row.flash { background-color: rgba(237,232,217,0.10); transition: none; }
-#xhisper-history .row.flash-out { transition: background-color 900ms cubic-bezier(0.16,1,0.3,1); }
-#xhisper-history .time { color: %(secondary)s; font-size: 11px; font-weight: 500;
+#xhisper-history .listrow.selected { background-color: rgba(255,255,255,0.09); }
+#xhisper-history .listrow.flash { background-color: rgba(237,232,217,0.10); transition: none; }
+#xhisper-history .listrow.flash-out { transition: background-color 900ms cubic-bezier(0.16,1,0.3,1); }
+#xhisper-history .listrow .rowtext { font-size: 12px; color: %(label)s; }
+#xhisper-history .listrow.selected .rowtext { color: %(ink)s; }
+#xhisper-history .rowtime, #xhisper-history .metatime { font-size: 11px; color: %(secondary)s;
     font-feature-settings: "tnum"; }
-#xhisper-history .entry { font-size: 13px; }
-#xhisper-history .entry selection { background-color: rgba(237,232,217,0.25); color: %(ink)s; }
+#xhisper-history .metaname { font-size: 12px; font-weight: 600; }
+#xhisper-history .detailtext, #xhisper-history .detailtext text { background-color: transparent;
+    color: %(ink)s; font-size: 14px; caret-color: %(ink)s; }
+#xhisper-history .detailtext text selection { background-color: rgba(237,232,217,0.25); color: %(ink)s; }
 #xhisper-history button { background-image: none; border: none; box-shadow: none;
     padding: 0; margin: 0; min-height: 0; min-width: 0; }
-#xhisper-history button.icon { min-width: 28px; min-height: 28px; border-radius: 14px;
-    background-color: rgba(255,255,255,0); color: %(label)s; transition: background-color 80ms linear; }
-#xhisper-history button.icon:hover { background-color: rgba(255,255,255,0.10); color: %(ink)s; }
-#xhisper-history button.icon:active { background-color: rgba(255,255,255,0.18); transition: none; }
-#xhisper-history button.icon.copied { background-color: rgba(150,200,140,0.14); color: %(success)s; }
-#xhisper-history button.icon.copied label { color: %(success)s; }
-#xhisper-history button.primary { min-height: 28px; border-radius: 14px; background-color: %(ink)s;
+#xhisper-history button.primary { min-height: 26px; border-radius: 13px; background-color: %(ink)s;
     transition: background-color 80ms linear; }
 #xhisper-history button.primary label { color: #1A1A1A; font-size: 12px; font-weight: 600; }
-#xhisper-history button.primary .glyph { color: rgba(26,26,26,0.5); font-size: 11px; }
+#xhisper-history button.primary .glyph { color: rgba(26,26,26,0.5); font-size: 11px; font-weight: 600; }
 #xhisper-history button.primary image { color: #1A1A1A; }
 #xhisper-history button.primary:hover { background-color: #F8F4E9; }
 #xhisper-history button.primary:active { background-color: #D4CFC1; transition: none; }
-#xhisper-history button.ghost { min-height: 28px; border-radius: 14px;
+#xhisper-history button.ghost { min-height: 26px; border-radius: 13px;
     background-color: rgba(255,255,255,0.10); transition: background-color 80ms linear; }
 #xhisper-history button.ghost label { font-size: 12px; font-weight: 500; }
 #xhisper-history button.ghost:hover { background-color: rgba(255,255,255,0.18); }
 #xhisper-history button.ghost:active { background-color: rgba(255,255,255,0.26); transition: none; }
+#xhisper-history button.ghost.copied, #xhisper-history button.ghost.copied:hover {
+    background-color: rgba(150,200,140,0.14); }
+#xhisper-history button.ghost.copied label, #xhisper-history button.ghost.copied image { color: %(success)s; }
+#xhisper-history button.copied label { font-weight: 600; }
 #xhisper-history button.close { min-width: 24px; min-height: 24px; margin: 2px; border-radius: 12px;
     background-color: rgba(255,255,255,0.08); color: %(label)s; transition: background-color 80ms linear; }
 #xhisper-history button.close:hover { background-color: rgba(255,255,255,0.16); }
 #xhisper-history button.close:active { background-color: rgba(255,255,255,0.24); transition: none; }
-#xhisper-history button.more { min-height: 20px; margin: 2px 0; padding: 0 2px; border-radius: 4px;
-    background-color: transparent; color: %(label)s; }
-#xhisper-history button.more label { font-size: 11px; font-weight: 500; color: %(label)s; }
-#xhisper-history button.more:hover label, #xhisper-history button.more:hover { color: %(ink)s; }
-#xhisper-history button.more:active label { color: rgba(237,232,217,0.7); }
 #xhisper-history .keycap { background-color: rgba(255,255,255,0.08); border-radius: 5px;
     padding: 0 5px; min-width: 8px; min-height: 18px; font-size: 11px; font-weight: 500; color: %(label)s; }
 #xhisper-history .hint { font-size: 11px; color: %(secondary)s; }
@@ -220,11 +1138,11 @@ CSS = """
     border-radius: 8px; }
 #xhisper-history .field.failed { border-color: %(error)s; }
 #xhisper-history .field textview, #xhisper-history .field textview text,
-#xhisper-history .field scrolledwindow { background-color: transparent; color: %(ink)s; font-size: 13px;
+#xhisper-history .field scrolledwindow { background-color: transparent; color: %(ink)s; font-size: 14px;
     caret-color: %(ink)s; }
 #xhisper-history .field textview text selection { background-color: rgba(237,232,217,0.25); }
 #xhisper-history .toast { background-color: rgba(40,40,40,0.98); border: 1px solid rgba(255,255,255,0.10);
-    border-radius: 17px; min-height: 32px; padding: 0 14px 0 12px; }
+    border-radius: 17px; min-height: 34px; padding: 0 14px 0 12px; }
 #xhisper-history .toast.with-chip { padding-right: 5px; }
 #xhisper-history .toast label { font-size: 12px; color: %(label)s; }
 #xhisper-history .toast .ok { color: %(success)s; }
@@ -286,6 +1204,7 @@ class Curve:
 CURVE_OUT = Curve(0.16, 1, 0.3, 1)
 CURVE_IN = Curve(0.4, 0, 1, 1)
 CURVE_STD = Curve(0.2, 0, 0, 1)
+CURVE_LINEAR = Curve(0, 0, 1, 1)
 
 
 class Tween:
@@ -321,214 +1240,6 @@ def reduce_motion():
         return not Gtk.Settings.get_default().props.gtk_enable_animations
     except Exception:
         return False
-
-
-# ----- The history file (macos/HistoryStore.swift) ---------------------------
-
-Entry = collections.namedtuple("Entry", "time text app")
-Entry.__new__.__defaults__ = ("",)
-Entry.__doc__ = """One history line: its stamp, the dictated text and the app's
-window class ("" on old lines or when unknown). Equal entries are the same
-line: an edit is matched on all three."""
-
-
-def parse_line(line):
-    """An Entry, or None for a line that is not one (bad JSON, no text)."""
-    try:
-        item = json.loads(line)
-    except ValueError:
-        return None
-    if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"]:
-        return None
-    app = item.get("app")
-    return Entry(str(item.get("time") or ""), item["text"], app if isinstance(app, str) else "")
-
-
-def load_entries(path=None):
-    """Newest first."""
-    entries = []
-    try:
-        with open(path or HISTORY_FILE, encoding="utf-8") as f:
-            for line in f:
-                entry = parse_line(line)
-                if entry is not None:
-                    entries.append(entry)
-    except (OSError, ValueError):
-        pass
-    return list(reversed(entries))
-
-
-def describe_time(stamp, now=None):
-    """"Just now" under 1 min, "N min ago" under 60 min, "N h ago" under 6 h,
-    then "Today 09:12", "Yesterday 14:03", "Mon 17:20" under 7 days, else
-    "12 Oct 09:30". 24 h clock. Future stamps read "Just now"."""
-    try:
-        when = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z").astimezone()
-    except (TypeError, ValueError):
-        return stamp or ""
-    now = now or datetime.now().astimezone()
-    age = (now - when).total_seconds()
-    if age < 60:
-        return "Just now"
-    if age < 3600:
-        return "%d min ago" % int(age // 60)
-    if age < 6 * 3600:
-        return "%d h ago" % int(age // 3600)
-    clock = when.strftime("%H:%M")
-    if when.date() == now.date():
-        return "Today " + clock
-    if when.date() == now.date() - timedelta(days=1):
-        return "Yesterday " + clock
-    days = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-    if age < 7 * 86400:
-        return "%s %s" % (days[when.weekday()], clock)
-    return "%02d %s %s" % (when.day, months[when.month - 1], clock)
-
-
-def display_lines(text):
-    """(bullet, text) per line: "- ", "* ", "• " become "•", "N. " keeps its
-    number. Display only: Copy and Paste use the raw stored text."""
-    out = []
-    for line in text.split("\n"):
-        for marker in ("- ", "* ", "• "):
-            if line.startswith(marker):
-                out.append(("•", line[len(marker):]))
-                break
-        else:
-            m = re.match(r"([0-9]+)\. ", line)
-            out.append((m.group(1) + ".", line[m.end():]) if m else (None, line))
-    return out
-
-
-RTL_RANGES = ((0x0590, 0x08FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF), (0x10800, 0x10FFF), (0x1E800, 0x1EFFF))
-
-
-def is_rtl(text):
-    """Right to left when the first strong (alphabetic) character is, like
-    CSS dir="auto"."""
-    for ch in text:
-        if ch.isalpha():
-            code = ord(ch)
-            return any(lo <= code <= hi for lo, hi in RTL_RANGES)
-    return False
-
-
-def encode_entry(stamp, text):
-    """Same shape as xhisper.sh's `jq -c` line: {"time":...,"text":...}."""
-    return json.dumps({"time": stamp, "text": text}, ensure_ascii=False, separators=(",", ":"))
-
-
-def update_history(entry, new_text, path=None, attempts=3):
-    """Replace one entry's text in place (matched on time, text and app):
-    every other key of its line is kept as it was (app included), only
-    `text` changes. Temp file created 0600, then renamed over the history.
-    False on failure."""
-    path = path or HISTORY_FILE
-    try:
-        with open(path, encoding="utf-8") as f:
-            original = f.read()
-    except (OSError, ValueError):
-        return False
-    lines = original.split("\n")
-    for i in range(len(lines) - 1, -1, -1):
-        if parse_line(lines[i]) == entry:
-            item = json.loads(lines[i])
-            item["text"] = new_text
-            lines[i] = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-            break
-    else:
-        return False
-    # Not xhisper.sh's "$HISTORY_FILE.tmp": both may write at once.
-    tmp = "%s.edit.%d" % (path, os.getpid())
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-        os.chmod(tmp, 0o600)
-        # A dictation may have been appended meanwhile (the window stays open
-        # while one runs): start over rather than drop it.
-        with open(path, encoding="utf-8") as f:
-            if f.read() != original:
-                os.unlink(tmp)
-                return update_history(entry, new_text, path, attempts - 1) if attempts > 1 else False
-        os.replace(tmp, path)
-        return True
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
-
-
-def arrival(shown, file):
-    """What a change of the history file does to the shown list: ("same",),
-    ("insert", count, keep) for new dictations on top (the oldest trimmed
-    off the end), or ("rebuild",) for anything else."""
-    if shown == file:
-        return ("same",)
-    if not shown or not file:
-        return ("rebuild",)
-    for k in range(len(file)):
-        keep = len(file) - k
-        if keep > len(shown):
-            continue
-        if file[k:] == shown[:keep] and not any(e in shown for e in file[:k]):
-            return ("insert", k, keep)
-    return ("rebuild",)
-
-
-def load_learn():
-    """xhisper-learn (the sibling file, else the one on PATH) as a module, for
-    its xhisperrc reader: one implementation of xhisper.sh's
-    clean_config_value rule for both programs. Importing it runs nothing
-    (constants, stdlib imports and functions; AT-SPI is imported inside the
-    functions that need it). None when it cannot be found."""
-    import importlib.machinery
-    import importlib.util
-    here = os.path.dirname(os.path.realpath(__file__))
-    for path in (os.path.join(here, "xhisper-learn"), shutil.which("xhisper-learn")):
-        if not path or not os.path.isfile(path):
-            continue
-        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ in bin dirs
-        try:
-            loader = importlib.machinery.SourceFileLoader("xhisper_learn", path)
-            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("xhisper_learn", loader))
-            loader.exec_module(module)
-            return module
-        except Exception:
-            continue
-        finally:
-            sys.dont_write_bytecode = keep
-    return None
-
-
-LEARN = load_learn()
-
-
-def config_value(key, default=None):
-    """One `key : value` from xhisperrc, read exactly as xhisper.sh reads it
-    (xhisper-learn's config_value: comment lines skipped, a quoted value up
-    to its closing quote, else cut at whitespace + '#', the last line for
-    the key wins); `default` when the key never appears."""
-    return LEARN.config_value(key, default) if LEARN is not None else default
-
-
-def whole_number(value):
-    """A value as bash's `[ "$v" -gt 0 ]` reads it: optional sign, ASCII
-    digits; None for anything else (empty, "5.0", "lots")."""
-    return int(value) if value is not None and re.fullmatch(r"[+-]?[0-9]+", value) else None
-
-
-def history_size():
-    """history-size as xhisper.sh uses it: 20 when the key is absent, else its
-    number; empty or not a number counts as 0. 0 or less means history off."""
-    value = config_value("history-size")
-    if value is None:
-        return 20
-    n = whole_number(value)
-    return n if n is not None else 0
 
 
 # ----- Helpers outside GTK ---------------------------------------------------
@@ -596,9 +1307,36 @@ def is_terminal_class(klass):
 
 
 def app_name(klass):
-    """"gnome-terminal-server,Gnome-terminal" -> "Gnome Terminal", for the footer."""
+    """"gnome-terminal-server,Gnome-terminal" -> "Gnome Terminal": a name for
+    a window class with no desktop file (the Paste tooltip)."""
     words = [w for w in re.split(r"[-_.\s]+", (klass or "").split(",")[-1]) if w]
     return " ".join(w[:1].upper() + w[1:] for w in words) or "the app"
+
+
+def class_candidates(app_id):
+    """The names a desktop file may go by for a WM_CLASS ("instance,Class" or
+    "Class"), lowercased: the class, then the instance."""
+    parts = [p.strip().lower() for p in (app_id or "").split(",") if p.strip()]
+    return list(dict.fromkeys(reversed(parts)))
+
+
+def match_desktop(app_id, infos):
+    """The (id, startup_wm_class, name) in `infos` that is the app `app_id`
+    (a window class): StartupWMClass first, then the desktop file id (whole,
+    or its last dotted part); None when no desktop file matches."""
+    names = class_candidates(app_id)
+    if not names:
+        return None
+    for name in names:
+        for info in infos:
+            if info[1] and info[1].lower() == name:
+                return info
+    for name in names:
+        for info in infos:
+            ident = info[0].lower()
+            if ident == name or ident.rsplit(".", 1)[-1] == name:
+                return info
+    return None
 
 
 def pipeline_pid():
@@ -648,6 +1386,69 @@ def paste_keystroke(terminal):
     return False
 
 
+def file_signature(path):
+    """mtime and size, to notice a change (the Stats tab's 1 s check)."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+# ----- App names and icons (Gio.DesktopAppInfo on the WM_CLASS) --------------
+
+class Apps:
+    """Desktop files matched to window classes, looked up once per process."""
+    infos = None
+    found = {}
+    pixbufs = {}
+
+    @classmethod
+    def info(cls, app_id):
+        if not app_id:
+            return None
+        if app_id not in cls.found:
+            if cls.infos is None:
+                cls.infos = []
+                for info in Gio.AppInfo.get_all():
+                    if isinstance(info, Gio.DesktopAppInfo):
+                        ident = (info.get_id() or "")
+                        ident = ident[:-8] if ident.endswith(".desktop") else ident
+                        cls.infos.append((ident, info.get_startup_wm_class() or "", info))
+            hit = match_desktop(app_id, [(i, w, n) for i, w, n in cls.infos])
+            cls.found[app_id] = hit[2] if hit else None
+        return cls.found[app_id]
+
+    @classmethod
+    def name(cls, app_id):
+        """The app's own name, else None (no desktop file)."""
+        info = cls.info(app_id)
+        return info.get_name() if info is not None else None
+
+    @classmethod
+    def display_name(cls, app_id):
+        """History's name for an entry's app: its own, else the last part of its id."""
+        return cls.name(app_id) or fallback_app_name(app_id)
+
+    @classmethod
+    def pixbuf(cls, app_id, size):
+        """The app's icon at `size` design units, None when it has none."""
+        key = (app_id, size)
+        if key not in cls.pixbufs:
+            pixbuf = None
+            info = cls.info(app_id)
+            gicon = info.get_icon() if info is not None else None
+            if gicon is not None:
+                try:
+                    found = Gtk.IconTheme.get_default().lookup_by_gicon(
+                        gicon, px(size), Gtk.IconLookupFlags.FORCE_SIZE)
+                    pixbuf = found.load_icon() if found is not None else None
+                except GLib.Error:
+                    pixbuf = None
+            cls.pixbufs[key] = pixbuf
+        return cls.pixbufs[key]
+
+
 # ----- Widgets -----------------------------------------------------------------
 
 def label(text, *classes, xalign=0.0):
@@ -663,8 +1464,29 @@ def icon(name, size):
     return image
 
 
+def set_class(widget, name, on):
+    ctx = widget.get_style_context()
+    if on:
+        ctx.add_class(name)
+    else:
+        ctx.remove_class(name)
+
+
+def rounded_rect(cr, x, y, w, h, r):
+    r = max(0, min(r, w / 2, h / 2))
+    cr.new_path()
+    if r == 0:
+        cr.rectangle(x, y, w, h)
+        return
+    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+    cr.arc(x + w - r, y + r, r, -0.5 * math.pi, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 0.5 * math.pi)
+    cr.arc(x + r, y + h - r, r, 0.5 * math.pi, math.pi)
+    cr.close_path()
+
+
 def bars_widget(heights, width, gap, radius, rgba, box_height):
-    """Rounded bars like the pill's: the header mark and the empty state."""
+    """Rounded bars like the pill's: the header mark and the empty states."""
     area = Gtk.DrawingArea()
     heights = [h * SCALE for h in heights]
     width, gap, radius, box_height = width * SCALE, gap * SCALE, radius * SCALE, px(box_height)
@@ -674,64 +1496,60 @@ def bars_widget(heights, width, gap, radius, rgba, box_height):
     def draw(_w, cr):
         cr.set_source_rgba(*rgba)
         for i, h in enumerate(heights):
-            x, y = i * (width + gap), (box_height - h) / 2
-            r = min(radius, width / 2, h / 2)
-            cr.new_sub_path()
-            cr.arc(x + r, y + r, r, 3.14159265, 4.71238898)
-            cr.arc(x + width - r, y + r, r, -1.5707963, 0)
-            cr.arc(x + width - r, y + h - r, r, 0, 1.5707963)
-            cr.arc(x + r, y + h - r, r, 1.5707963, 3.14159265)
-            cr.close_path()
-        cr.fill()
+            rounded_rect(cr, i * (width + gap), (box_height - h) / 2, width, h, radius)
+            cr.fill()
         return False
     area.connect("draw", draw)
     return area
 
 
-def ink_rgba(alpha):
-    return (237 / 255, 232 / 255, 217 / 255, alpha)
+def ui_font(size, weight=Pango.Weight.NORMAL):
+    """The desktop's UI font at `size` design units (absolute: cairo scales it)."""
+    try:
+        name = Gtk.Settings.get_default().props.gtk_font_name or "Sans"
+    except Exception:
+        name = "Sans"
+    desc = Pango.FontDescription.from_string(name)
+    desc.set_absolute_size(size * Pango.SCALE)
+    desc.set_weight(weight)
+    return desc
 
 
-class RowButton(Gtk.Button):
-    """A row action (A9 §5, §6): the 28 px icon button (Edit, Copy), the
-    primary capsule (Paste, or Copy without a paste target; Save) and the
-    ghost capsule (Cancel). Copy turns into "✓ Copied" for a moment."""
+class Capsule(Gtk.Button):
+    """An action capsule of the right pane (A9 §5, §6), 26 high: the primary
+    (Paste, or Copy without a paste target; Save) and the ghost (Copy, Edit,
+    Cancel). The primary that ↩ triggers shows ↩ 6 after its label. Copy
+    turns into "✓ Copied" for a moment: the green capsule for the ghost, the
+    label on the primary's own fill."""
 
-    def __init__(self, kind, text=None, icon_name=None, tooltip=None):
+    def __init__(self, kind, text, tooltip=None, glyph=False):
         super().__init__()
         self.kind = kind
         self.set_can_focus(False)
         self.set_relief(Gtk.ReliefStyle.NONE)
         self.get_style_context().add_class(kind)
+        self.set_size_request(-1, px(ACTION_HEIGHT))
+        self.set_valign(Gtk.Align.CENTER)
         if tooltip:
             self.set_tooltip_text(tooltip)
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
                                transition_duration=160, interpolate_size=True, hhomogeneous=False)
-        self.rest = Gtk.Box(spacing=px(6), halign=Gtk.Align.CENTER)
-        if icon_name:
-            self.rest.pack_start(icon(icon_name, 14), False, False, 0)
-            self.set_size_request(px(28), px(28))
-        else:
-            self.rest.set_margin_start(px(12))
-            self.rest.set_margin_end(px(12))
-            self.rest.pack_start(label(text), False, False, 0)
-        self.glyph = label("↩", "glyph")
-        self.glyph.set_no_show_all(True)
-        self.rest.pack_start(self.glyph, False, False, 0)
+        rest = Gtk.Box(spacing=px(6), halign=Gtk.Align.CENTER)
+        side = 12 if kind == "primary" else 11
+        rest.set_margin_start(px(side))
+        rest.set_margin_end(px(side))
+        rest.pack_start(label(text), False, False, 0)
+        if glyph:
+            rest.pack_start(label("↩", "glyph"), False, False, 0)
         copied = Gtk.Box(spacing=px(5))
-        copied.set_margin_start(px(9 if icon_name else 10))
-        copied.set_margin_end(px(11 if icon_name else 12))
+        copied.set_margin_start(px(9 if kind == "ghost" else 10))
+        copied.set_margin_end(px(11 if kind == "ghost" else 12))
         copied.pack_start(icon("object-select-symbolic", 12), False, False, 0)
         copied.pack_start(label("Copied"), False, False, 0)
-        self.stack.add_named(self.rest, "rest")
+        self.stack.add_named(rest, "rest")
         self.stack.add_named(copied, "copied")
         self.add(self.stack)
         self.inert = False
-
-    def set_return_glyph(self, on):
-        if self.kind == "icon":
-            return
-        self.glyph.set_visible(on)
 
     def show_copied(self, shown=None):
         """160 ms widen + crossfade into the check and "Copied", hold 1200,
@@ -741,8 +1559,7 @@ class RowButton(Gtk.Button):
                 shown()
             return
         self.inert = True
-        if self.kind == "icon":
-            self.get_style_context().add_class("copied")
+        self.get_style_context().add_class("copied")
         self.stack.set_transition_duration(160)
         self.stack.set_visible_child_name("copied")
 
@@ -756,255 +1573,166 @@ class RowButton(Gtk.Button):
         GLib.timeout_add(160 + 1200, back)
 
 
-class Row(Gtk.EventBox):
-    """One history entry (A9 §4, A5): radius 11, padding T6 R12 B12 L12; a
-    28 px meta line (time left, actions right), the text 2 below, "Show
-    more" below the text when it is clamped."""
+class Segmented(Gtk.EventBox):
+    """A header segmented control (spec "Window"): track padding 2, gap 2,
+    radius 12, white 6 %; segments 20 high, padding 0 10, radius 10, 12
+    medium secondary ink, primary on hover, selected white 14 % + primary
+    ink. A click picks a segment and calls `on_select`; it never takes the
+    keys (no focus). Inert (an edit is open): 40 % and no clicks."""
 
-    def __init__(self, entry, index, controller):
+    def __init__(self, titles, on_select):
         super().__init__()
-        self.entry, self.index, self.c = entry, index, controller
         self.set_visible_window(False)
-        self.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
-        self.connect("enter-notify-event", self.on_enter)
-        self.connect("leave-notify-event", self.on_leave)
-        self.hovered = self.is_target = self.expanded = self.editing = self.dimmed = False
-        self.lines = 1
-        self.measured_width = 0
-        self.highlight = None  # (words, alpha) while the learned words are lit
-        self.actions_alpha = 0.0
-        self.actions_tween = None
-        self.actions_shown = False
+        self.on_select = on_select
+        self.selected = 0
+        self.inert = False
+        self.fade = None
+        track = Gtk.Box(spacing=px(2), valign=Gtk.Align.CENTER)
+        track.get_style_context().add_class("segtrack")
+        self.buttons = []
+        for i, title in enumerate(titles):
+            b = Gtk.Button(label=title)
+            b.set_can_focus(False)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.get_style_context().add_class("seg")
+            b.connect("clicked", lambda _b, i=i: self.pick(i))
+            track.pack_start(b, False, False, 0)
+            self.buttons.append(b)
+        self.add(track)
+        self.set_valign(Gtk.Align.CENTER)
+        # The track between segments is part of the control: no window drag.
+        self.connect("button-press-event", lambda *_: True)
+        self.set_selected(0)
 
-        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.box.get_style_context().add_class("row")
-        self.add(self.box)
-        meta = Gtk.Box(spacing=px(4))
-        meta.set_size_request(-1, px(28))
-        self.time = label("", "time")
-        self.time.set_ellipsize(Pango.EllipsizeMode.END)
-        self.time.set_valign(Gtk.Align.CENTER)
-        meta.pack_start(self.time, True, True, 0)
-        self.actions = Gtk.Box(spacing=px(4), valign=Gtk.Align.CENTER)
-        self.actions.set_opacity(0)
-        meta.pack_end(self.actions, False, False, 0)
-        self.box.pack_start(meta, False, False, 0)
+    def pick(self, i):
+        if self.inert or i == self.selected:
+            return
+        self.set_selected(i)
+        self.on_select(i)
 
-        self.text = Gtk.Label(xalign=0, wrap=True, selectable=True)
-        self.text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.text.set_ellipsize(Pango.EllipsizeMode.END)
-        self.text.get_style_context().add_class("entry")
-        self.text.set_margin_top(px(2))
-        self.text.set_can_focus(False)
-        self.text.connect("size-allocate", self.on_text_allocate)
-        # RTL (A9): the whole entry reads right to left. Measured: the label's
-        # xalign 1 right-aligns every wrapped line; flipping the widget's own
-        # direction as well flips Pango's alignment back to the left.
-        if is_rtl(entry[1]):
-            self.text.set_xalign(1.0)
-        self.box.pack_start(self.text, False, False, 0)
+    def set_selected(self, i):
+        self.selected = i
+        for k, b in enumerate(self.buttons):
+            set_class(b, "selected", k == i)
 
-        self.more = Gtk.Button()
-        self.more.set_can_focus(False)
-        self.more.set_relief(Gtk.ReliefStyle.NONE)
-        self.more.get_style_context().add_class("more")
-        self.more.set_halign(Gtk.Align.START)
-        more_box = Gtk.Box(spacing=px(3))
-        self.more_label = label("Show more")
-        self.more_icon = icon("pan-down-symbolic", 10)
-        more_box.pack_start(self.more_label, False, False, 0)
-        more_box.pack_start(self.more_icon, False, False, 0)
-        self.more.add(more_box)
-        self.more.connect("clicked", lambda *_: self.set_expanded(not self.expanded))
-        more_box.show_all()
-        self.more.set_no_show_all(True)
-        self.box.pack_start(self.more, False, False, 0)
-        self.watch_crossings(self.more)
-        self.watch_crossings(self.text)
-        self.field = None
-        self.refresh_time()
-        self.render_text()
+    def set_inert(self, on):
+        if on == self.inert:
+            return
+        self.inert = on
+        self.set_above_child(on)  # the event box takes (and drops) every click
+        if self.fade:
+            self.fade.stop()
+        start, end = self.get_opacity(), DIM if on else 1.0
+        self.fade = Tween(0 if reduce_motion() else (0.18 if on else 0.15), CURVE_STD,
+                          lambda e: self.set_opacity(start + (end - start) * e))
+
+
+class DayLabel(Gtk.Box):
+    """A day label of the list (11, secondary, padding 12 8 4; 4 on top for
+    the list's first line)."""
+
+    def __init__(self, text, first):
+        super().__init__()
+        self.text = text
+        self.label = label(text, "daylabel")
+        self.label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.label.set_margin_start(px(8))
+        self.label.set_margin_end(px(8))
+        self.label.set_margin_bottom(px(4))
+        self.pack_start(self.label, True, True, 0)
+        self.set_first(first)
         self.show_all()
 
-    # The buttons, the selectable text and Show more have input windows of
-    # their own: going onto one sends the row a "leave" (and the actions faded
-    # out under the pointer, 2026-10-18). So every crossing just asks where
-    # the pointer really is.
-    def on_enter(self, *_):
-        GLib.idle_add(self.recheck_hover)
+    def set_first(self, first):
+        self.label.set_margin_top(px(4 if first else 12))
 
-    def on_leave(self, *_):
-        GLib.idle_add(self.recheck_hover)
 
-    def watch_crossings(self, widget):
-        widget.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
-        widget.connect("enter-notify-event", self.on_enter)
-        widget.connect("leave-notify-event", self.on_leave)
+class ListRow(Gtk.EventBox):
+    """One dictation in the left list: 34 high, radius 9, padding 0 8; icon
+    18 (an empty slot when the app is unknown), the first line (12, one
+    line, ellipsis; right to left text right-aligned), the short time (11,
+    secondary), 9 between. Selected white 9 % with the text in primary ink,
+    hover 4 %. Beside an edit: 40 %, no hover, no clicks."""
 
-    def pointer_inside(self):
-        window = self.get_window()  # the parent's window: the allocation is in it
-        if window is None or not self.get_mapped():
+    def __init__(self, entry, index, on_click, now=None):
+        super().__init__()
+        self.entry, self.index, self.on_click = entry, index, on_click
+        self.hovered = self.selected = self.dimmed = False
+        self.fade = None
+        self.set_visible_window(False)
+        self.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                        | Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.connect("enter-notify-event", self.on_cross, True)
+        self.connect("leave-notify-event", self.on_cross, False)
+        self.connect("button-press-event", self.on_press)
+        self.box = Gtk.Box(spacing=px(ROW_GAP))
+        self.box.get_style_context().add_class("listrow")
+        self.box.set_size_request(-1, px(ROW_HEIGHT))
+        self.icon_slot = Gtk.Box()
+        self.icon_slot.set_size_request(px(ROW_ICON), px(ROW_ICON))
+        self.icon_slot.set_valign(Gtk.Align.CENTER)
+        self.box.pack_start(self.icon_slot, False, False, 0)
+        self.text = label("", "rowtext")
+        self.text.set_ellipsize(Pango.EllipsizeMode.END)
+        self.text.set_single_line_mode(True)
+        self.text.set_valign(Gtk.Align.CENTER)
+        self.box.pack_start(self.text, True, True, 0)
+        self.time = label("", "rowtime", xalign=1.0)
+        self.time.set_valign(Gtk.Align.CENTER)
+        self.box.pack_end(self.time, False, False, 0)
+        self.add(self.box)
+        self.update(entry, now)
+        self.show_all()
+
+    def update(self, entry, now=None):
+        """Show `entry` (a saved edit changes its first line)."""
+        self.entry = entry
+        for child in self.icon_slot.get_children():
+            self.icon_slot.remove(child)
+        pixbuf = Apps.pixbuf(entry.app, ROW_ICON) if entry.app else None
+        if pixbuf is not None:
+            self.icon_slot.pack_start(Gtk.Image.new_from_pixbuf(pixbuf), True, True, 0)
+            self.icon_slot.show_all()
+        self.text.set_text(first_line(entry.text))
+        self.text.set_xalign(1.0 if is_rtl(entry.text) else 0.0)
+        self.refresh_time(now)
+
+    def refresh_time(self, now=None):
+        self.time.set_text(short_time(self.entry.time, now))
+
+    def on_cross(self, _w, event, inside):
+        if event.detail == Gdk.NotifyType.INFERIOR:
             return False
-        pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
-        _win, x, y, _mask = window.get_device_position(pointer)
-        a = self.get_allocation()
-        return a.x <= x < a.x + a.width and a.y <= y < a.y + a.height
-
-    def recheck_hover(self):
-        inside = self.pointer_inside()
-        if inside != self.hovered:
-            self.hovered = inside
-            self.refresh(True)
+        self.hovered = inside
+        self.refresh()
         return False
 
-    def set_actions(self, buttons):
-        for child in self.actions.get_children():
-            self.actions.remove(child)
-        for b in buttons:
-            self.actions.pack_start(b, False, False, 0)
-            if not getattr(b, "crossings_watched", False):
-                b.crossings_watched = True
-                self.watch_crossings(b)
-        self.actions.show_all()
+    def on_press(self, _w, event):
+        if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS and not self.dimmed:
+            self.on_click(self)
+        return True  # never drags the window
 
-    def refresh_time(self):
-        """"2 min ago", or "2 min ago · Editing" while the editor is open."""
-        self.time.set_text(describe_time(self.entry[0]) + (" · Editing" if self.editing else ""))
+    def refresh(self):
+        set_class(self.box, "hover", self.hovered and not self.dimmed and not self.selected)
+        set_class(self.box, "selected", self.selected)
 
-    def refresh(self, animated):
-        """Fill and actions: shown on hover, the Enter target and the row being edited."""
-        hover = self.hovered and self.c.editing is None and not self.dimmed
-        ctx = self.box.get_style_context()
-        for cls, on in (("hover", hover and not self.editing), ("target", self.is_target),
-                        ("editing", self.editing)):
-            if on:
-                ctx.add_class(cls)
-            else:
-                ctx.remove_class(cls)
-        if self.primary is not None:
-            self.primary.set_return_glyph(self.is_target and not self.editing)
-        show = self.is_target or self.editing or hover
-        if show == self.actions_shown:
-            return
-        self.actions_shown = show
-        if self.actions_tween:
-            self.actions_tween.stop()
-        start, end = self.actions_alpha, 1.0 if show else 0.0
-        if not animated:
-            self.set_actions_alpha(end)
-            return
-
-        def step(e):
-            self.set_actions_alpha(start + (end - start) * e)
-        self.actions_tween = Tween(0.12 if show else 0.08, CURVE_OUT if show else CURVE_IN, step)
-
-    primary = None
-    copy_button = None
-
-    def set_actions_alpha(self, a):
-        self.actions_alpha = a
-        self.actions.set_opacity(a)
-
-    def set_target(self, on):
-        self.is_target = on
-        self.refresh(True)
-        self.apply_clamp()
-
-    def set_expanded(self, on):
-        self.expanded = on
-        self.apply_clamp()
-
-    def markup(self):
-        esc = GLib.markup_escape_text
-        words, alpha = self.highlight or ([], 0)
-        pattern = None
-        if words and alpha > 0:
-            pattern = re.compile(r"(?<!\w)(%s)(?!\w)" % "|".join(re.escape(w) for w in words))
-        parts = []
-        for bullet, line in display_lines(self.entry[1]):
-            text = esc(line)
-            if pattern:
-                text = "".join(
-                    '<span background="#EDE8D9" bgalpha="%d%%">%s</span>' % (max(1, int(alpha * 16)), esc(p))
-                    if i % 2 else esc(p) for i, p in enumerate(pattern.split(line)))
-            if bullet:
-                text = '<span foreground="#CCC7BA" alpha="62%%">%s</span> %s' % (esc(bullet), text)
-            parts.append(text)
-        return "\n".join(parts)
-
-    def render_text(self):
-        self.text.set_markup(self.markup())
-        self.measured_width = 0  # re-measure
-
-    def on_text_allocate(self, _w, alloc):
-        if alloc.width != self.measured_width and alloc.width > 1:
-            self.measured_width = alloc.width
-            layout = self.text.create_pango_layout(None)
-            layout.set_markup(self.markup(), -1)
-            layout.set_width(alloc.width * Pango.SCALE)
-            layout.set_wrap(Pango.WrapMode.WORD_CHAR)
-            lines = layout.get_line_count()
-            if lines != self.lines:
-                self.lines = lines
-                GLib.idle_add(lambda: self.apply_clamp() or False)
-
-    def apply_clamp(self):
-        """3 lines (6 on the Enter target) with "Show more"; expanded shows all."""
-        if self.editing:
-            return
-        clamp = 6 if self.is_target else 3
-        truncatable = self.lines > clamp
-        self.text.set_lines(-1 if (self.expanded and truncatable) else clamp)
-        self.text.set_ellipsize(Pango.EllipsizeMode.NONE if (self.expanded and truncatable)
-                                else Pango.EllipsizeMode.END)
-        self.more_label.set_text("Show less" if self.expanded else "Show more")
-        self.more_icon.set_from_icon_name("pan-up-symbolic" if self.expanded else "pan-down-symbolic",
-                                          Gtk.IconSize.MENU)
-        self.more.set_visible(truncatable)
+    def set_selected(self, on):
+        self.selected = on
+        self.refresh()
 
     def set_dimmed(self, on):
-        """Another row is edited (A5): whole row at 40 %, no hover, no clicks."""
         if on == self.dimmed:
             return
         self.dimmed = on
-        self.set_above_child(on)  # the event box swallows every click
-        start = self.get_opacity()
-        end = 0.4 if on else 1.0
-        Tween(0.18 if on else 0.15, CURVE_STD, lambda e: self.set_opacity(start + (end - start) * e))
-        self.refresh(True)
-
-    def enter_edit(self, field, buttons):
-        self.editing = True
-        self.field = field
-        self.refresh_time()
-        self.rest_actions = self.actions.get_children()
-        self.set_actions(buttons)
-        self.text.hide()
-        self.more.hide()
-        field.set_margin_top(px(2))
-        self.box.pack_start(field, False, False, 0)
-        field.show_all()
-        self.refresh(True)
-
-    def leave_edit(self, saved_text=None):
-        if not self.editing:
-            return
-        if saved_text is not None:
-            self.entry = self.entry._replace(text=saved_text)
-        self.editing = False
-        if self.field is not None:
-            self.box.remove(self.field)
-            self.field = None
-        self.set_actions(self.rest_actions)
-        self.refresh_time()
-        self.text.show()
-        self.render_text()
-        self.lines = 1
-        self.apply_clamp()
-        self.refresh(True)
+        self.refresh()
+        if self.fade:
+            self.fade.stop()
+        start, end = self.get_opacity(), DIM if on else 1.0
+        self.fade = Tween(0 if reduce_motion() else (0.18 if on else 0.15), CURVE_STD,
+                          lambda e: self.set_opacity(start + (end - start) * e))
 
     def flash(self):
-        """A7 new entry: an ink 0.10 fill that fades out over 900 ms."""
+        """A new entry: an ink 0.10 fill that fades out over 900 ms."""
         ctx = self.box.get_style_context()
         ctx.add_class("flash")
 
@@ -1015,37 +1743,38 @@ class Row(Gtk.EventBox):
             return False
         GLib.timeout_add(60, fade)
 
-    def highlight_words(self, words):
-        """A4: the learned words lit for 1500 ms, then faded out over 600 ms."""
-        self.highlight = (words, 1.0)
-        self.render_text()
 
-        def fade(e):
-            self.highlight = (words, 1 - e) if e < 1 else None
-            self.render_text()
-        Tween(0.6, CURVE_STD, fade, delay=1.5)
+def line_spacing(view, size, line_height):
+    """Pixels to add around each line of `view` so its `size` text sits on a
+    `line_height` line (design units); CSS-like, half above, half below."""
+    layout = view.create_pango_layout("Ag")
+    layout.set_font_description(ui_font(size * SCALE))
+    natural = layout.get_pixel_size()[1]
+    extra = max(0, int(round(line_height * SCALE)) - natural)
+    above = extra // 2
+    view.set_pixels_above_lines(above)
+    view.set_pixels_below_lines(extra - above)
+    view.set_pixels_inside_wrap(extra)
 
 
 class EditField(Gtk.Box):
-    """The edit field (A3): 13 px text on black 0.28, 1 px border, radius 8,
-    padding 7 x 9; grows with its text from 2 to 10 lines, then scrolls."""
+    """The edit field (spec "Edit"): the right pane's text area becomes it.
+    14 / 22.4 text on black 0.28, a 1 px border (237,232,217 @0.55; error
+    colour after a failed save), radius 8, padding 7; it fills the area and
+    scrolls."""
 
     def __init__(self, text):
         super().__init__()
         self.get_style_context().add_class("field")
         self.view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
-        self.view.set_left_margin(px(9))
-        self.view.set_right_margin(px(9))
-        self.view.set_top_margin(px(7))
-        self.view.set_bottom_margin(px(7))
-        self.view.set_pixels_inside_wrap(1)
+        for side in ("left", "right", "top", "bottom"):
+            getattr(self.view, "set_%s_margin" % side)(px(7))
+        line_spacing(self.view, DETAIL_FONT, DETAIL_LINE)
         self.view.get_buffer().set_text(text)
         if is_rtl(text):
             self.view.set_direction(Gtk.TextDirection.RTL)
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        scroll.set_propagate_natural_height(True)
-        scroll.set_min_content_height(px(2 * LINE_HEIGHT + 14))
-        scroll.set_max_content_height(px(10 * LINE_HEIGHT + 14))
+        scroll.set_overlay_scrolling(True)
         scroll.add(self.view)
         self.pack_start(scroll, True, True, 0)
         buf = self.view.get_buffer()
@@ -1057,15 +1786,595 @@ class EditField(Gtk.Box):
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
 
     def set_failed(self, on):
-        ctx = self.get_style_context()
-        if on:
-            ctx.add_class("failed")
+        set_class(self, "failed", on)
+
+
+class DetailPane(Gtk.Box):
+    """The History tab's right pane (spec "Right pane"), padding 16 20 14:
+    the meta line (icon 18, app name, long time, then `N words` on the
+    right), the text 14 below it (14 / 22.4, selectable, scrolls), the
+    actions 12 below that: Paste ↩ · Copy · Edit, or without a paste target
+    Copy ↩ · Edit; while editing the text area is the field and the actions
+    Save ↩ · Cancel."""
+
+    def __init__(self, controller):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.c = controller
+        self.entry = None
+        self.paste_name = None
+        self.copy_button = None
+        self.field = None
+        self.actions_built = False
+        self.mark_fade = None
+        pad_top, side, pad_bottom = DETAIL_PADDING
+
+        self.meta = Gtk.Box(spacing=px(8))
+        self.meta.set_size_request(-1, px(ROW_ICON))
+        self.meta.set_margin_top(px(pad_top))
+        self.meta.set_margin_start(px(side))
+        self.meta.set_margin_end(px(side))
+        self.app_icon = Gtk.Image()
+        self.app_icon.set_no_show_all(True)
+        self.app_icon.set_valign(Gtk.Align.CENTER)
+        self.meta.pack_start(self.app_icon, False, False, 0)
+        self.name = label("", "metaname")
+        self.name.set_ellipsize(Pango.EllipsizeMode.END)
+        self.name.set_margin_end(px(4))  # the mockup's 4 more after the name
+        self.name.set_no_show_all(True)
+        self.meta.pack_start(self.name, False, False, 0)
+        self.time = label("", "metatime")
+        self.time.set_ellipsize(Pango.EllipsizeMode.END)
+        self.meta.pack_start(self.time, False, False, 0)
+        self.words = label("", "metatime", xalign=1.0)
+        self.meta.pack_end(self.words, False, False, 0)
+        self.pack_start(self.meta, False, False, 0)
+
+        # The text area runs 8 past the padding (the text view's own margin).
+        self.area = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.area.set_margin_top(px(7))
+        self.area.set_margin_start(px(side - 8))
+        self.area.set_margin_end(px(side - 8))
+        self.area.set_margin_bottom(px(12))
+        self.text_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.text_scroll.set_overlay_scrolling(True)
+        self.text_scroll.set_margin_top(px(14 - 7))
+        self.view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, editable=False, cursor_visible=False)
+        self.view.get_style_context().add_class("detailtext")
+        self.view.set_left_margin(px(8))
+        self.view.set_right_margin(px(8))
+        line_spacing(self.view, DETAIL_FONT, DETAIL_LINE)
+        buf = self.view.get_buffer()
+        self.bullet_tag = buf.create_tag("bullet", foreground_rgba=Gdk.RGBA(*SECONDARY_RGBA))
+        tabs = Pango.TabArray.new(1, True)
+        tabs.set_tab(0, Pango.TabAlign.LEFT, px(16))
+        # List items hang: wrapped lines line up with the text after the bullet.
+        self.hang_tag = buf.create_tag("hang", left_margin=px(8 + 16), indent=-px(16), tabs=tabs)
+        self.learned_tag = buf.create_tag("learned", background_rgba=Gdk.RGBA(*ink_rgba(0.16)))
+        self.text_scroll.add(self.view)
+        self.area.add_named(self.text_scroll, "text")
+        self.pack_start(self.area, True, True, 0)
+
+        self.actions = Gtk.Box(spacing=px(8), halign=Gtk.Align.START)
+        self.actions.set_size_request(-1, px(ACTION_HEIGHT))
+        self.actions.set_margin_start(px(side))
+        self.actions.set_margin_bottom(px(pad_bottom))
+        self.pack_end(self.actions, False, False, 0)
+
+    # ----- showing an entry ----------------------------------------------------
+
+    def show_entry(self, entry, paste_name, now=None):
+        """Show `entry` (None: nothing). Another entry starts at the top of
+        its text. `paste_name` None: no paste target, Copy is the primary."""
+        copied = self.copy_button is not None and self.copy_button.inert
+        if rebuild_actions(not self.actions_built, paste_name != self.paste_name, entry != self.entry, copied):
+            self.paste_name = paste_name
+            self.set_view_actions()
+        if entry == self.entry:
+            self.refresh_time(now)
+            return
+        self.entry = entry
+        self.set_text(entry, now)
+
+    def set_text(self, entry, now=None):
+        if self.mark_fade:
+            self.mark_fade.stop()
+            self.mark_fade = None
+        buf = self.view.get_buffer()
+        buf.set_text("")
+        if entry is None:
+            self.app_icon.hide()
+            self.name.hide()
+            self.time.set_text("")
+            self.words.set_text("")
+            return
+        pixbuf = Apps.pixbuf(entry.app, ROW_ICON) if entry.app else None
+        if pixbuf is not None:
+            self.app_icon.set_from_pixbuf(pixbuf)
+            self.app_icon.show()
         else:
-            ctx.remove_class("failed")
+            self.app_icon.hide()
+        self.name.set_text(Apps.display_name(entry.app) if entry.app else "")
+        self.name.set_visible(bool(entry.app))
+        self.words.set_text(words_label(word_count(entry.text)))
+        self.refresh_time(now)
+        self.view.set_direction(Gtk.TextDirection.RTL if is_rtl(entry.text) else Gtk.TextDirection.LTR)
+        lines = display_lines(entry.text)
+        for i, (bullet, line) in enumerate(lines):
+            end = "\n" if i < len(lines) - 1 else ""
+            if bullet:
+                buf.insert_with_tags(buf.get_end_iter(), bullet, self.bullet_tag, self.hang_tag)
+                buf.insert_with_tags(buf.get_end_iter(), "\t" + line + end, self.hang_tag)
+            else:
+                buf.insert(buf.get_end_iter(), line + end)
+        buf.place_cursor(buf.get_start_iter())
+        self.text_scroll.get_vadjustment().set_value(0)
+
+    def refresh_time(self, now=None):
+        if self.entry is None:
+            self.time.set_text("")
+            return
+        self.time.set_text(long_time(self.entry.time, now) + (" · Editing" if self.field else ""))
+
+    def set_view_actions(self):
+        """Paste ↩ · Copy · Edit, or without a paste target Copy ↩ · Edit."""
+        self.actions_built = True
+        edit = Capsule("ghost", "Edit", "Edit")
+        edit.connect("clicked", lambda *_: self.c.edit_entry())
+        if self.paste_name is not None:
+            paste = Capsule("primary", "Paste", "Paste into %s" % self.paste_name, glyph=True)
+            paste.connect("clicked", lambda *_: self.c.paste_entry(self.c.selected))
+            copy = Capsule("ghost", "Copy", "Copy")
+            buttons = [paste, copy, edit]
+        else:
+            copy = Capsule("primary", "Copy", "Copy", glyph=True)
+            buttons = [copy, edit]
+        copy.connect("clicked", lambda *_: self.c.copy_entry(self.c.selected))
+        self.copy_button = copy
+        self.set_actions(buttons)
+
+    def set_actions(self, buttons):
+        for child in self.actions.get_children():
+            self.actions.remove(child)
+        for b in buttons:
+            self.actions.pack_start(b, False, False, 0)
+        self.actions.show_all()
+
+    def show_copied(self, shown=None):
+        if self.copy_button is not None:
+            self.copy_button.show_copied(shown)
+        elif shown:
+            shown()
+
+    # ----- edit ------------------------------------------------------------------
+
+    def begin_edit(self, field):
+        """The text area becomes the field, the actions Save ↩ and Cancel, the
+        time gains " · Editing"."""
+        self.clear_marks()
+        self.field = field
+        self.area.add_named(field, "edit")
+        field.show_all()
+        self.area.set_transition_duration(0 if reduce_motion() else 180)
+        self.area.set_visible_child_name("edit")
+        save = Capsule("primary", "Save", glyph=True)
+        save.connect("clicked", lambda *_: self.c.finish_edit(True))
+        cancel = Capsule("ghost", "Cancel")
+        cancel.connect("clicked", lambda *_: self.c.finish_edit(False))
+        self.set_actions([save, cancel])
+        self.copy_button = None
+        self.refresh_time()
+
+    def end_edit(self, entry, paste_name):
+        """Back to the text, showing `entry` (the saved text, or the old one),
+        with the actions for today's paste target."""
+        field, self.field = self.field, None
+        self.entry = entry
+        self.paste_name = paste_name
+        self.set_text(entry)
+        self.set_view_actions()
+        self.area.set_transition_duration(0 if reduce_motion() else 150)
+        self.area.set_visible_child_name("text")
+        if field is not None:
+            GLib.timeout_add(200, lambda: (field.get_parent() is self.area and self.area.remove(field)) or False)
+
+    # ----- learned words -----------------------------------------------------------
+
+    def clear_marks(self):
+        if self.mark_fade:
+            self.mark_fade.stop()
+            self.mark_fade = None
+        buf = self.view.get_buffer()
+        buf.remove_tag(self.learned_tag, buf.get_start_iter(), buf.get_end_iter())
+
+    def highlight_words(self, words):
+        """The learned words get a 237,232,217 @0.16 box for 1500 ms, which
+        then fades out over 600 ms (std)."""
+        if self.field is not None:
+            return
+        self.clear_marks()
+        buf = self.view.get_buffer()
+        shown = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        ranges = word_ranges(words, shown)
+        if not ranges:
+            return
+        self.learned_tag.set_property("background-rgba", Gdk.RGBA(*ink_rgba(0.16)))
+        for start, end in ranges:
+            buf.apply_tag(self.learned_tag, buf.get_iter_at_offset(start), buf.get_iter_at_offset(end))
+
+        def step(e):
+            self.learned_tag.set_property("background-rgba", Gdk.RGBA(*ink_rgba(0.16 * (1 - e))))
+
+        def done():
+            self.mark_fade = None
+            self.clear_marks()
+        self.mark_fade = Tween(0.6, CURVE_STD, step, done, delay=1.5)
+
+
+def empty_state():
+    """An empty state (A6): seven bars, a title and one line of help,
+    centred in its area and raised 22. Returns (box, title, body)."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=px(6),
+                  halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    box.set_margin_bottom(px(44))
+    box.set_margin_start(px(40))
+    box.set_margin_end(px(40))
+    bars = bars_widget([6, 10, 15, 20, 15, 10, 6], 4, 3, 2, ink_rgba(0.35), 28)
+    bars.set_halign(Gtk.Align.CENTER)
+    bars.set_margin_bottom(px(8))
+    box.pack_start(bars, False, False, 0)
+    title = label("", "empty-title", xalign=0.5)
+    box.pack_start(title, False, False, 0)
+    body = label("", "empty-body", xalign=0.5)
+    body.set_justify(Gtk.Justification.CENTER)
+    body.set_line_wrap(True)
+    body.set_max_width_chars(38)
+    box.pack_start(body, False, False, 0)
+    return box, title, body
+
+
+class StatsArea(Gtk.DrawingArea):
+    """The Stats tab's content, drawn (macos/StatsView.swift's arrange()):
+    padding 18 20, two columns 28 apart, left 1.12 : right 1. Left: the
+    headline, the sub line, the waveform with its axis, three figures.
+    Right: where you dictate, what xhisper did, languages (a block with no
+    data is left out). Laid out in design units; cairo scales to pixels."""
+
+    PAD, TOP, GUTTER = 20, 18, 28
+
+    def __init__(self):
+        super().__init__()
+        self.summary = None
+        self.wpm = 40
+        self.ops = []          # what to draw, in design units
+        self.chart = None      # (x, y, w, h) of the waveform
+        self.hovered = None
+        self.tip_alpha = 0.0
+        self.tip_fade = None
+        self.width = 0
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("size-allocate", self.on_allocate)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("leave-notify-event", lambda *_: self.set_hover(None) or False)
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+        self.measure = cairo.Context(surface)
+
+    # ----- text --------------------------------------------------------------
+
+    def layout(self, text, size, weight=Pango.Weight.NORMAL, width=None, ellipsize=False, markup=False,
+               line_height=None, align=None, cr=None):
+        layout = PangoCairo.create_layout(cr or self.measure)
+        layout.set_font_description(ui_font(size, weight))
+        if markup:
+            layout.set_markup(text, -1)
+        else:
+            layout.set_text(text, -1)
+        if width is not None:
+            layout.set_width(int(max(1, width) * Pango.SCALE))
+            if ellipsize:
+                layout.set_ellipsize(Pango.EllipsizeMode.END)
+            else:
+                layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        if line_height is not None:
+            natural = layout.get_extents()[1].height / Pango.SCALE / max(1, layout.get_line_count())
+            layout.set_spacing(int(max(0, line_height - natural) * Pango.SCALE))
+        if align is not None:
+            layout.set_alignment(align)
+        return layout
+
+    def text_op(self, x, y, text, size, rgba, weight=Pango.Weight.NORMAL, width=None, ellipsize=False,
+                markup=False, line_height=None, align=None):
+        """Queue a text; returns its height."""
+        lay = self.layout(text, size, weight, width, ellipsize, markup, line_height, align)
+        h = lay.get_extents()[1].height / Pango.SCALE
+        self.ops.append(("text", x, y, (text, size, weight, width, ellipsize, markup, line_height, align), rgba))
+        return h
+
+    # ----- content -------------------------------------------------------------
+
+    def set(self, summary, wpm):
+        self.summary, self.wpm = summary, wpm
+        self.hovered = None
+        self.tip_alpha = 0.0
+        self.arrange()
+
+    def on_allocate(self, _w, alloc):
+        width = alloc.width / SCALE
+        if abs(width - self.width) > 0.5:
+            self.width = width
+            GLib.idle_add(lambda: self.arrange() or False)
+
+    def arrange(self):
+        """Lay everything out for the current width; ask for the height it needs."""
+        s, width = self.summary, self.width
+        self.ops = []
+        if s is None or width <= 0:
+            return
+        pad, top, gutter = self.PAD - GRAB, self.TOP, self.GUTTER  # the scroller sits GRAB in
+        left_w = rounded((width - pad * 2 - gutter) * 1.12 / 2.12)
+        right_x = pad + left_w + gutter
+        right_w = width - pad - right_x
+        ink, lab, sec = ink_rgba(1), LABEL_RGBA, SECONDARY_RGBA
+
+        y = top
+        y += self.text_op(pad, y, headline(s.words, s.range, s.weeks), 19, ink, Pango.Weight.SEMIBOLD, left_w) + 5
+        y += self.text_op(pad, y, subline(s.seconds, s.words, self.wpm), 12, lab, width=left_w, line_height=17) + 14
+        self.chart = (pad, y, left_w, CHART_HEIGHT)
+        y += CHART_HEIGHT + 4
+        first, last = axis(s.buckets, s.range)
+        ha = self.text_op(pad, y, first, 11, sec, width=left_w / 2, ellipsize=True)
+        self.text_op(pad + left_w / 2, y, last, 11, sec, width=left_w / 2, align=Pango.Alignment.RIGHT)
+        y += ha + 16
+        self.ops.append(("rect", pad, y, left_w, 1, 0, (1, 1, 1, 0.06)))
+        y += 1 + 12
+        column = left_w / 3
+        fig_h = 0
+        for i, (value, caption) in enumerate(figures(s)):
+            x = pad + i * column + (14 if i > 0 else 0)
+            w = column - (14 if i > 0 else 0)
+            hv = self.text_op(x, y, '<span font_features="tnum">%s</span>' % GLib.markup_escape_text(value), 17,
+                              ink, Pango.Weight.SEMIBOLD, w, ellipsize=True, markup=True)
+            hc = self.text_op(x, y + hv, caption, 11, sec, width=w, ellipsize=True)
+            fig_h = max(fig_h, hv + hc)
+        for i in (1, 2):
+            self.ops.append(("rect", pad + i * column, y, 1, fig_h, 0, (1, 1, 1, 0.06)))
+        left_bottom = y + fig_h
+
+        ry = top
+        blocks = []
+        if s.apps:
+            blocks.append(self.apps_block)
+        did_figures = did(s.trimmed, s.learned, s.silent, s.failed)
+        if did_figures:
+            blocks.append(lambda x, y, w: self.did_block(x, y, w, did_figures))
+        if s.languages:
+            blocks.append(self.languages_block)
+        for i, block in enumerate(blocks):
+            if i > 0:
+                ry += 24
+            ry += block(right_x, ry, right_w)
+        height = max(left_bottom, ry) + top
+        self.set_size_request(-1, int(math.ceil(height * SCALE)))
+        self.queue_draw()
+
+    def block_title(self, x, y, w, title):
+        return self.text_op(x, y, title, 12, ink_rgba(1), Pango.Weight.SEMIBOLD, w) + 8
+
+    def apps_block(self, x, y, w):
+        """"Where you dictate": rows 27 high, icon 20 | name 76 | bar | "58 %"
+        (34), 9 between; the bar 6 high against the top app, 6 at least, ink 80 %."""
+        top = y + self.block_title(x, y, w, APPS_TITLE)
+        row_h, gap, pct_w = 27, 9, 34
+        name_x, track_x = 20 + gap, 20 + gap + 76 + gap
+        track_w = max(0, w - track_x - gap - pct_w)
+        top_percent = max(1, self.summary.apps[0].percent)
+        for i, share in enumerate(self.summary.apps):
+            ry = top + i * row_h
+            pixbuf = Apps.pixbuf(share.key, 20) if share.key else None
+            if pixbuf is not None:
+                self.ops.append(("pixbuf", x, ry + (row_h - 20) / 2, 20, pixbuf))
+            else:  # Other, or an app with no icon: a blank rounded square
+                self.ops.append(("rect", x, ry + (row_h - 20) / 2, 20, 20, 6, (1, 1, 1, 0.08)))
+            name = share_app_name(share, Apps.name)
+            hn = self.layout(name, 12, width=76, ellipsize=True).get_extents()[1].height / Pango.SCALE
+            self.text_op(x + name_x, ry + rounded((row_h - hn) / 2), name, 12, ink_rgba(1), width=76, ellipsize=True)
+            self.ops.append(("rect", x + track_x, ry + (row_h - 6) / 2, track_w, 6, 3, (1, 1, 1, 0.06)))
+            fill_w = min(track_w, max(6, track_w * share.percent / top_percent))
+            self.ops.append(("rect", x + track_x, ry + (row_h - 6) / 2, fill_w, 6, 3, ink_rgba(0.8)))
+            pct = '<span font_features="tnum">%s</span>' % GLib.markup_escape_text(percent_text(share.percent))
+            hp = self.layout(pct, 12, markup=True).get_extents()[1].height / Pango.SCALE
+            self.text_op(x + w - pct_w, ry + rounded((row_h - hp) / 2), pct, 12, LABEL_RGBA, width=pct_w,
+                         markup=True, align=Pango.Alignment.RIGHT)
+        return top - y + len(self.summary.apps) * row_h
+
+    def did_block(self, x, y, w, items):
+        """"What xhisper did": two columns (14 apart, rows 10 apart) of a value
+        (14 semibold) and what it counts."""
+        top = y + self.block_title(x, y, w, DID_TITLE)
+        column = (w - 14) / 2
+        ry, row_h = top, 0
+        for i, (value, caption) in enumerate(items):
+            if i % 2 == 0 and i > 0:
+                ry += row_h + 10
+                row_h = 0
+            cx = x + (0 if i % 2 == 0 else column + 14)
+            value_markup = '<span font_features="tnum">%s</span>' % GLib.markup_escape_text(value)
+            lay = self.layout(value_markup, 14, Pango.Weight.SEMIBOLD, markup=True)
+            vw, vh = (v / Pango.SCALE for v in (lay.get_extents()[1].width, lay.get_extents()[1].height))
+            self.text_op(cx, ry, value_markup, 14, ink_rgba(1), Pango.Weight.SEMIBOLD, markup=True)
+            ch = self.layout(caption, 12).get_extents()[1].height / Pango.SCALE
+            self.text_op(cx + vw + 6, ry + (vh - ch) / 2 + 1, caption, 12, LABEL_RGBA,
+                         width=max(1, column - vw - 6), ellipsize=True)
+            row_h = max(row_h, vh)
+        return ry + row_h - y
+
+    def languages_block(self, x, y, w):
+        """"Languages": one stacked bar (8 high, 2 between, radius 4, 6 at
+        least) at ink 100 %, 55 %, 28 %, 16 %, its key 7 under it (swatch 8, 11)."""
+        top = y + self.block_title(x, y, w, LANGUAGES_TITLE)
+        inks = (1, 0.55, 0.28, 0.16)
+        langs = self.summary.languages
+        room = w - 2 * max(0, len(langs) - 1)
+        widths = [max(6, room * s.percent / 100) for s in langs]
+        widest = max(range(len(widths)), key=lambda i: widths[i])
+        widths[widest] -= sum(widths) - room
+        bx = 0
+        for i, share in enumerate(langs):
+            self.ops.append(("rect", x + rounded(bx), top, max(0, rounded(widths[i])), 8, 4,
+                             ink_rgba(inks[min(i, len(inks) - 1)])))
+            bx += widths[i] + 2
+        kx, ky, line_h = 0, top + 8 + 7, 0
+        for i, share in enumerate(langs):
+            text = '<span font_features="tnum">%s</span>' % GLib.markup_escape_text(language_key(share))
+            lay = self.layout(text, 11, markup=True)
+            lw, lh = (v / Pango.SCALE for v in (lay.get_extents()[1].width, lay.get_extents()[1].height))
+            if kx > 0 and kx + 13 + lw > w:
+                kx, ky = 0, ky + line_h + 4
+            self.ops.append(("rect", x + kx, ky + rounded((lh - 8) / 2), 8, 8, 2,
+                             ink_rgba(inks[min(i, len(inks) - 1)])))
+            self.text_op(x + kx + 13, ky, text, 11, LABEL_RGBA, markup=True)
+            line_h = max(line_h, lh)
+            kx += 13 + lw + 14
+        return ky + line_h - y
+
+    # ----- the waveform --------------------------------------------------------
+
+    def bar_rect(self, i):
+        """Bar `i` in design units: words against the busiest; an empty day a 4 dot."""
+        x0, y0, w0, h0 = self.chart
+        buckets = self.summary.buckets
+        count = len(buckets)
+        w, gap = bar_width(count, w0), chart_gap(count)
+        total = w * count + gap * (count - 1)
+        x = x0 + (w0 - total) / 2 + i * (w + gap)
+        if buckets[i].words == 0:
+            d = CHART_MIN_BAR
+            return (x + (w - d) / 2, y0 + (h0 - d) / 2, d, d)
+        busiest = max(b.words for b in buckets)
+        h = bar_height(buckets[i].words, busiest)
+        return (x, y0 + (h0 - h) / 2, w, h)
+
+    def on_motion(self, _w, event):
+        if self.summary is None or self.chart is None:
+            return False
+        x, y = event.x / SCALE, event.y / SCALE
+        cx, cy, cw, ch = self.chart
+        inside = cx <= x <= cx + cw and cy <= y <= cy + ch
+        self.set_hover(chart_column(x - cx, len(self.summary.buckets), cw) if inside else None)
+        return False
+
+    def set_hover(self, index):
+        """The bar under the pointer goes to full ink and its tip fades in (80 ms)."""
+        if index == self.hovered:
+            return
+        self.hovered = index
+        if self.tip_fade:
+            self.tip_fade.stop()
+        start, end = self.tip_alpha, 1.0 if index is not None else 0.0
+
+        def step(e):
+            self.tip_alpha = start + (end - start) * e
+            self.queue_draw()
+        self.tip_fade = Tween(0 if reduce_motion() else 0.08, CURVE_LINEAR, step)
+
+    def draw_ops(self, cr):
+        for op in self.ops:
+            if op[0] == "rect":
+                _k, x, y, w, h, r, rgba = op
+                rounded_rect(cr, x, y, w, h, r)
+                cr.set_source_rgba(*rgba)
+                cr.fill()
+            elif op[0] == "pixbuf":
+                _k, x, y, size, pixbuf = op
+                cr.save()
+                cr.translate(x, y)
+                cr.scale(size / pixbuf.get_width(), size / pixbuf.get_height())
+                Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+                cr.paint()
+                cr.restore()
+            else:
+                _k, x, y, args, rgba = op
+                lay = self.layout(*args, cr=cr)
+                cr.move_to(x, y)
+                cr.set_source_rgba(*rgba)
+                PangoCairo.show_layout(cr, lay)
+
+    def on_draw(self, _w, cr):
+        if self.summary is None or not self.ops:
+            return False
+        cr.scale(SCALE, SCALE)
+        self.draw_ops(cr)
+        buckets = self.summary.buckets
+        for i, b in enumerate(buckets):
+            x, y, w, h = self.bar_rect(i)
+            rounded_rect(cr, x, y, w, h, min(4, w / 2, h / 2))
+            cr.set_source_rgba(*ink_rgba(bar_opacity(i == len(buckets) - 1, b.words == 0, i == self.hovered)))
+            cr.fill()
+        if self.hovered is not None and self.hovered < len(buckets) and self.tip_alpha > 0:
+            self.draw_tip(cr, buckets[self.hovered], self.bar_rect(self.hovered))
+        return False
+
+    def draw_tip(self, cr, bucket, bar):
+        """The bar's tip (surface 48,48,48, radius 8, padding 5 9, 11): its
+        label in primary ink, its numbers in secondary; 6 over the bar, the
+        centre kept 110 from the sides."""
+        markup = '%s <span foreground="#CCC7BA" alpha="62%%">%s</span>' % (
+            GLib.markup_escape_text(bucket_label(bucket)), GLib.markup_escape_text(tip_detail(bucket)))
+        lay = self.layout(markup, 11, markup=True, cr=cr)
+        ext = lay.get_extents()[1]
+        tw, th = ext.width / Pango.SCALE + 18, ext.height / Pango.SCALE + 10
+        centre = min(max(bar[0] + bar[2] / 2, 110), max(110, self.width - 110))
+        x, y = rounded(centre - tw / 2), rounded(bar[1] - 6 - th)
+        cr.push_group()
+        for k in range(4):  # a soft shadow, 4 down
+            rounded_rect(cr, x - k, y + 4 - k + 2, tw + 2 * k, th + 2 * k, 8 + k)
+            cr.set_source_rgba(0, 0, 0, 0.35 / 6)
+            cr.fill()
+        rounded_rect(cr, x, y, tw, th, 8)
+        cr.set_source_rgba(48 / 255, 48 / 255, 48 / 255, 0.98)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.10)
+        cr.set_line_width(1 / SCALE)
+        cr.stroke()
+        cr.move_to(x + 9, y + 5)
+        cr.set_source_rgba(*ink_rgba(1))
+        PangoCairo.show_layout(cr, lay)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(self.tip_alpha)
+
+
+class StatsView(Gtk.Stack):
+    """The Stats tab: the drawn content in a scroller (shorter than its
+    content, the tab scrolls), or the empty state; nothing until the first
+    load has landed (no empty-state flash)."""
+
+    def __init__(self):
+        super().__init__()
+        self.add_named(Gtk.Box(), "blank")
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroll.set_overlay_scrolling(True)
+        self.scroll.set_margin_start(px(GRAB))
+        self.scroll.set_margin_end(px(GRAB))
+        self.area = StatsArea()
+        self.scroll.add(self.area)
+        self.add_named(self.scroll, "content")
+        box, self.empty_title, self.empty_body = empty_state()
+        self.add_named(box, "empty")
+        self.set_visible_child_name("blank")
+
+    def show_summary(self, summary, wpm, stats_on):
+        if summary.is_empty:
+            self.empty_title.set_text(empty_title(summary.range))
+            self.empty_body.set_text(stats_empty_body(stats_on))
+            self.area.set_hover(None)
+            self.set_visible_child_name("empty")
+            return
+        self.area.set(summary, wpm)
+        self.set_visible_child_name("content")
 
 
 class HistoryWindow(Gtk.ApplicationWindow):
-    def __init__(self, app):
+    def __init__(self, app, tab="history"):
         super().__init__(application=app, type=Gtk.WindowType.TOPLEVEL)
         self.app = app
         self.set_name("xhisper-history")
@@ -1082,12 +2391,17 @@ class HistoryWindow(Gtk.ApplicationWindow):
         self.reduce = reduce_motion()
         self.margin = px(SHADOW) if self.composited else 0
 
+        self.tab = tab
         self.entries = []
-        self.rows = []
-        self.editing = None        # (entry, field, row) while an entry is edited
+        self.items = []            # list_items of the shown list
+        self.item_widgets = []     # one per item (a Revealer around arrivals)
+        self.rows = []             # ListRow per entry, in entry order
+        self.selected = 0          # the entry ↩ acts on
+        self.size = history_size()
+        self.editing = None        # (entry, field) while an entry is edited
         self.stale = False         # the file changed during an edit: apply after it
+        self.pin_next = False      # that change applies with the selection pinned on the edited entry
         self.actions_stale = False  # the paste target changed during an edit
-        self.target_index = 0      # the row ↩ acts on
         self.closing = False
         self.pasting = False
         self.closing_after_copy = False
@@ -1096,6 +2410,7 @@ class HistoryWindow(Gtk.ApplicationWindow):
         self.awaiting_focus = False  # shown during a dictation: no keys until it pasted
         self.pipeline = None
         self.motion = None
+        self.tab_fade = None
         self.toast = None
         self.toast_kind = None
         self.toast_hold = None
@@ -1105,7 +2420,12 @@ class HistoryWindow(Gtk.ApplicationWindow):
         self.new_chip_shown = False
         self.target = None         # the window Paste goes to (dict), None hides Paste
         self.return_window = None  # the window to hand the keys back to on close
-        self.drag = None
+        self.day = local(current()).date()
+        self.stats_range = "30"    # on every open
+        self.stats_lines = None    # stats.jsonl as last loaded; None until Stats first shows
+        self.stats_sig = None
+        self.stats_loading = False
+        self.stats_again = False
 
         self.connect("draw", self.on_draw)
         self.connect("key-press-event", self.on_key)
@@ -1123,26 +2443,27 @@ class HistoryWindow(Gtk.ApplicationWindow):
 
         self.build()
         self.populate()
+        self.show_tab(animated=False)
 
         self.monitor = Gio.File.new_for_path(HISTORY_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.monitor.connect("changed", self.on_file_changed)
         self.refresh_pending = False
         GLib.timeout_add(250, self.watch_pipeline)
         GLib.timeout_add_seconds(30, self.refresh_times)
+        GLib.timeout_add(1000, self.watch_stats)
 
     # ----- building ------------------------------------------------------------
 
     def build(self):
         overlay = Gtk.Overlay()
-        overlay.set_margin_start(self.margin)
-        overlay.set_margin_end(self.margin)
-        overlay.set_margin_top(self.margin)
-        overlay.set_margin_bottom(self.margin)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(overlay, "set_margin_" + side)(self.margin)
         self.add(overlay)
         main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         overlay.add(main)
 
-        # Header (44): mark, title, close. It is the window's drag area.
+        # Header (44): mark, History | Stats, the Stats range, close. It is
+        # the window's drag area; its bottom line is always shown.
         header = Gtk.EventBox()
         header.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
         header.connect("button-press-event", self.on_header_press)
@@ -1152,9 +2473,9 @@ class HistoryWindow(Gtk.ApplicationWindow):
         mark = bars_widget([5, 9, 14, 8, 11], 2, 1.5, 1, ink_rgba(1), 14)
         mark.set_margin_start(px(16))
         hbox.pack_start(mark, False, False, 0)
-        title = label("History", "title")
-        title.set_margin_start(px(7))
-        hbox.pack_start(title, False, False, 0)
+        self.tabs = Segmented(["History", "Stats"], lambda i: self.set_tab(("history", "stats")[i]))
+        self.tabs.set_margin_start(px(10))
+        hbox.pack_start(self.tabs, False, False, 0)
         close = Gtk.Button()
         close.set_can_focus(False)
         close.set_relief(Gtk.ReliefStyle.NONE)
@@ -1162,35 +2483,29 @@ class HistoryWindow(Gtk.ApplicationWindow):
         close.set_tooltip_text("Close (esc)")
         close.add(icon("window-close-symbolic", 10))
         close.set_valign(Gtk.Align.CENTER)
+        close.set_margin_start(px(10 - 2))
         close.set_margin_end(px(10 - 2))
         close.connect("clicked", lambda *_: self.close_animated())
         hbox.pack_end(close, False, False, 0)
+        self.ranges = Segmented([RANGE_TITLES[r] for r in RANGES], self.set_range)
+        self.ranges.set_selected(RANGES.index(self.stats_range))
+        self.ranges.show_all()  # its insides; the window's show_all skips it
+        self.ranges.hide()
+        self.ranges.set_no_show_all(True)
+        hbox.pack_end(self.ranges, False, False, 0)
         header.add(hbox)
         main.pack_start(header, False, False, 0)
-        self.header_sep = Gtk.Box()
-        self.header_sep.get_style_context().add_class("sep")
-        self.header_sep.set_opacity(0)
-        main.pack_start(self.header_sep, False, False, 0)
-        self.header_scrolled = False
+        sep = Gtk.Box()
+        sep.get_style_context().add_class("sep")
+        main.pack_start(sep, False, False, 0)
 
-        self.stack = Gtk.Stack()
-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.scroll.set_overlay_scrolling(True)
-        self.scroll.set_margin_start(px(GRAB))
-        self.scroll.set_margin_end(px(GRAB))
-        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=px(4))
-        self.list.set_margin_start(px(8) - px(GRAB))
-        self.list.set_margin_end(px(8) - px(GRAB))
-        self.list.set_margin_bottom(px(8))
-        self.list.set_valign(Gtk.Align.START)
-        self.scroll.add(self.list)
-        self.vadj = self.scroll.get_vadjustment()
-        self.vadj.connect("value-changed", self.on_scrolled)
-        self.stack.add_named(self.scroll, "list")
-        self.stack.add_named(self.make_empty(), "empty")
-        main.pack_start(self.stack, True, True, 0)
+        self.content = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.content.add_named(self.build_history(), "history")
+        self.stats_view = StatsView()
+        self.content.add_named(self.stats_view, "stats")
+        main.pack_start(self.content, True, True, 0)
 
-        # Footer (32): keycap hints, one right-aligned.
+        # Footer (32): keycap hints, the right side text.
         sep = Gtk.Box()
         sep.get_style_context().add_class("sep")
         main.pack_start(sep, False, False, 0)
@@ -1202,14 +2517,36 @@ class HistoryWindow(Gtk.ApplicationWindow):
         fbox.set_size_request(-1, px(32) - 1)
         self.hints = Gtk.Box(spacing=px(16))
         self.hints.set_margin_start(px(16))
-        self.trailing_hint = Gtk.Box(spacing=px(16))
-        self.trailing_hint.set_margin_end(px(16))
+        self.footer_right = label("", "hint", xalign=1.0)
+        self.footer_right.set_margin_end(px(16))
+        self.footer_right.set_ellipsize(Pango.EllipsizeMode.START)
         fbox.pack_start(self.hints, False, False, 0)
-        fbox.pack_end(self.trailing_hint, False, False, 0)
+        fbox.pack_end(self.footer_right, True, True, 0)
         footer.add(fbox)
         main.pack_start(footer, False, False, 0)
 
-        # The "N new" chip, under the header.
+    def build_history(self):
+        """The History tab: list (274) | 1 px line | detail, or the empty
+        state across both. The "N new" chip sits on the list, the toasts on
+        the right pane: both hide with the tab."""
+        self.history_stack = Gtk.Stack()
+        panes = Gtk.Box()
+
+        left = Gtk.Overlay()
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroll.set_overlay_scrolling(True)
+        self.scroll.set_margin_start(px(GRAB))
+        self.scroll.set_size_request(px(LIST_WIDTH) - px(GRAB), -1)
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.list.set_margin_start(px(LIST_PADDING) - px(GRAB))
+        self.list.set_margin_end(px(LIST_PADDING))
+        self.list.set_margin_top(px(LIST_PADDING))
+        self.list.set_margin_bottom(px(LIST_PADDING))
+        self.list.set_valign(Gtk.Align.START)
+        self.scroll.add(self.list)
+        self.vadj = self.scroll.get_vadjustment()
+        self.vadj.connect("value-changed", self.on_scrolled)
+        left.add(self.scroll)
         self.new_chip = Gtk.Button()
         self.new_chip.set_can_focus(False)
         self.new_chip.get_style_context().add_class("newchip")
@@ -1221,34 +2558,32 @@ class HistoryWindow(Gtk.ApplicationWindow):
         self.new_chip.set_tooltip_text("Scroll to the newest")
         self.new_chip.set_halign(Gtk.Align.CENTER)
         self.new_chip.set_valign(Gtk.Align.START)
-        self.new_chip.set_margin_top(px(44 + 8))
+        self.new_chip.set_margin_top(px(8))
         self.new_chip.connect("clicked", lambda *_: self.scroll_to_top())
         self.new_chip.set_no_show_all(True)
-        overlay.add_overlay(self.new_chip)
+        left.add_overlay(self.new_chip)
+        panes.pack_start(left, False, False, 0)
 
-        # Toasts, 12 above the footer.
+        vsep = Gtk.Box()
+        vsep.get_style_context().add_class("vsep")
+        panes.pack_start(vsep, False, False, 0)
+
+        right = Gtk.Overlay()
+        self.detail = DetailPane(self)
+        right.add(self.detail)
+        # Toasts: centred on the right pane, 12 above its action row.
         self.toast_slot = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.END)
-        self.toast_slot.set_margin_bottom(px(32 + 12))
-        overlay.add_overlay(self.toast_slot)
-        overlay.set_overlay_pass_through(self.toast_slot, False)
+        self.toast_bottom = px(DETAIL_PADDING[2] + ACTION_HEIGHT + 12)
+        self.toast_slot.set_margin_bottom(self.toast_bottom)
+        right.add_overlay(self.toast_slot)
+        right.set_overlay_pass_through(self.toast_slot, False)
+        panes.pack_start(right, True, True, 0)
 
-    def make_empty(self):
-        """A6: seven bars, title, one line of help; centred, raised 22."""
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=px(6),
-                      halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
-        box.set_margin_bottom(px(44))
-        bars = bars_widget([6, 10, 15, 20, 15, 10, 6], 4, 3, 2, ink_rgba(0.35), 28)
-        bars.set_halign(Gtk.Align.CENTER)
-        bars.set_margin_bottom(px(8))
-        box.pack_start(bars, False, False, 0)
-        box.pack_start(label("No dictations yet", "empty-title", xalign=0.5), False, False, 0)
-        body = label("Hold your dictation hotkey and speak. Your last %d dictations will show up here."
-                     % history_size(), "empty-body", xalign=0.5)
-        body.set_justify(Gtk.Justification.CENTER)
-        body.set_line_wrap(True)
-        body.set_max_width_chars(38)
-        box.pack_start(body, False, False, 0)
-        return box
+        self.history_stack.add_named(panes, "panes")
+        box, title, self.empty_body_label = empty_state()
+        title.set_text("No dictations yet")
+        self.history_stack.add_named(box, "empty")
+        return self.history_stack
 
     # ----- drawing, shape, resize ----------------------------------------------
 
@@ -1274,30 +2609,17 @@ class HistoryWindow(Gtk.ApplicationWindow):
             steps = 16
             for k in range(steps):
                 spread = self.margin * (1 - k / steps)
-                self.rounded(cr, x - spread / 2, y + px(8) - spread / 2, w + spread, h + spread, r + spread / 2)
+                rounded_rect(cr, x - spread / 2, y + px(8) - spread / 2, w + spread, h + spread, r + spread / 2)
                 cr.set_source_rgba(0, 0, 0, 0.45 / steps * 1.4)
                 cr.fill()
-        self.rounded(cr, x, y, w, h, r)
+        rounded_rect(cr, x, y, w, h, r)
         cr.set_source_rgba(*SURFACE)
         cr.fill()
-        self.rounded(cr, x + 0.5, y + 0.5, w - 1, h - 1, max(0, r - 0.5))
+        rounded_rect(cr, x + 0.5, y + 0.5, w - 1, h - 1, max(0, r - 0.5))
         cr.set_source_rgba(*EDGE)
         cr.set_line_width(1)
         cr.stroke()
         return False
-
-    @staticmethod
-    def rounded(cr, x, y, w, h, r):
-        r = max(0, min(r, w / 2, h / 2))
-        cr.new_path()
-        if r == 0:
-            cr.rectangle(x, y, w, h)
-            return
-        cr.arc(x + r, y + r, r, 3.14159265, 4.71238898)
-        cr.arc(x + w - r, y + r, r, -1.5707963, 0)
-        cr.arc(x + w - r, y + h - r, r, 0, 1.5707963)
-        cr.arc(x + r, y + h - r, r, 1.5707963, 3.14159265)
-        cr.close_path()
 
     def on_size_allocate(self, _w, _alloc):
         """Clicks on the shadow go through to the windows below."""
@@ -1332,17 +2654,17 @@ class HistoryWindow(Gtk.ApplicationWindow):
         x_, y_ = wx - x, wy - y
         if x_ < 0 or y_ < 0 or x_ > w or y_ > h:
             return None
-        grab, span = px(GRAB), px(CORNER_SPAN)
+        grab, span_ = px(GRAB), px(CORNER_SPAN)
         left, right, top, bottom = x_ < grab, x_ > w - grab, y_ < grab, y_ > h - grab
         if left or right:
-            if y_ < span:
+            if y_ < span_:
                 top = True
-            elif y_ > h - span:
+            elif y_ > h - span_:
                 bottom = True
         if top or bottom:
-            if x_ < span:
+            if x_ < span_:
                 left = True
-            elif x_ > w - span:
+            elif x_ > w - span_:
                 right = True
         E = Gdk.WindowEdge
         table = {(True, False, True, False): E.NORTH_WEST, (False, True, True, False): E.NORTH_EAST,
@@ -1397,94 +2719,220 @@ class HistoryWindow(Gtk.ApplicationWindow):
     def on_footer_press(self, widget, event):
         return self.try_resize(widget, event)
 
-    # ----- list ------------------------------------------------------------------
+    # ----- tabs (spec "Window") ---------------------------------------------------
+
+    def set_tab(self, tab):
+        """A segment click, Tab, a raise. Never under an open edit. Nothing
+        here asks for the keys: a switch made while a dictation runs leaves
+        them with the user's app."""
+        if self.editing is not None or tab == self.tab:
+            self.tabs.set_selected(0 if self.tab == "history" else 1)
+            return
+        self.tab = tab
+        self.show_tab(animated=True)
+
+    def show_tab(self, animated):
+        """150 ms crossfade, the range control and the footer follow."""
+        self.tabs.set_selected(0 if self.tab == "history" else 1)
+        self.content.set_transition_duration(0 if (self.reduce or not animated) else 150)
+        self.content.set_visible_child_name(self.tab)
+        self.ranges.set_visible(self.tab == "stats")
+        focus = self.get_focus()
+        if focus is not None and self.tab == "stats" and focus.is_ancestor(self.history_stack):
+            self.set_focus(None)  # the hidden tab must not keep the focus
+        if self.tab == "stats":
+            self.ensure_stats()
+        self.update_footer()
+
+    def set_range(self, i):
+        self.stats_range = RANGES[i]
+        if self.stats_lines is not None:
+            self.draw_stats()
+
+    # ----- stats --------------------------------------------------------------------
+
+    def ensure_stats(self):
+        """Loaded on the tab's first show, then redrawn from the loaded lines."""
+        if self.stats_lines is None:
+            self.load_stats()
+        else:
+            self.draw_stats()
+
+    def load_stats(self):
+        """stats.jsonl off the main thread, drawn on it. One load at a time;
+        a change meanwhile loads again once it lands."""
+        if self.stats_loading:
+            self.stats_again = True
+            return
+        self.stats_loading = True
+
+        def work():
+            sig = file_signature(STATS_FILE)
+            lines = load_stats()
+            GLib.idle_add(lambda: self.stats_loaded(lines, sig) or False)
+        threading.Thread(target=work, daemon=True).start()
+
+    def stats_loaded(self, lines, sig):
+        self.stats_loading = False
+        self.stats_lines, self.stats_sig = lines, sig
+        if self.stats_again:
+            self.stats_again = False
+            self.load_stats()
+        self.draw_stats()
+
+    def draw_stats(self):
+        if self.stats_lines is None:
+            return
+        self.stats_view.show_summary(Summary(self.stats_lines, self.stats_range), typing_wpm(), stats_enabled())
+
+    def watch_stats(self):
+        """Every second once Stats has shown: reload when the file changed."""
+        if self.closing:
+            return False
+        if self.stats_lines is not None and not self.stats_loading and file_signature(STATS_FILE) != self.stats_sig:
+            self.load_stats()
+        return True
+
+    # ----- the list -------------------------------------------------------------------
 
     def populate(self):
-        """The whole list from the file, the Enter target on the newest."""
+        """The whole list from the file, the selection on the newest and in
+        view: on open and on a raise."""
         self.rebuild(load_entries(), keep_place=False)
 
-    def rebuild(self, entries, keep_place):
+    def rebuild(self, file, keep_place, pinned=False):
+        """Both panes from `file`. `keep_place` (a live change that is not a
+        plain arrival) keeps the selection on its entry; `pinned`: an edit
+        just closed on it. Never under an open editor: applied once it closes."""
         if self.editing:
-            self.stale = True  # don't wipe an edit in progress
+            self.stale = True
             return
         self.cancel_copy_close()
         y = self.vadj.get_value()
-        moved = self.entries[self.target_index] if (keep_place and 0 < self.target_index < len(self.entries)) else None
-        expanded = {r.entry for r in self.rows if r.expanded} if keep_place else set()
-        for child in self.list.get_children():
-            self.list.remove(child)
-        self.entries = entries
-        self.target_index = entries.index(moved) if moved in entries else 0
-        self.rows = []
-        for i, entry in enumerate(entries):
-            row = self.make_row(entry, i)
-            if entry in expanded:
-                row.expanded = True
-            self.rows.append(row)
-            self.list.pack_start(row, False, False, 0)
-        self.stack.set_visible_child_name("list" if entries else "empty")
-        if keep_place and entries:
-            GLib.idle_add(lambda: self.vadj.set_value(y) or False)
+        was = self.entries[self.selected] if 0 <= self.selected < len(self.entries) else None
+        self.selected = selection_after_rebuild(was, self.selected, file, pinned) if keep_place else 0
+        self.entries = file
+        self.size = history_size()
+        self.build_list()
+        if file:
+            self.history_stack.set_visible_child_name("panes")
         else:
+            self.empty_body_label.set_text(empty_body(self.size))
+            self.history_stack.set_visible_child_name("empty")
+        self.show_detail()
+        if keep_place and file:
+            GLib.idle_add(lambda: self.vadj.set_value(min(y, max(0, self.vadj.get_upper()
+                                                                - self.vadj.get_page_size()))) or False)
+        else:
+            self.vadj.set_value(0)
             self.hide_new_chip()
         self.update_footer()
 
-    def make_row(self, entry, index):
-        """Actions Edit · Copy · Paste, the primary capsule last: Paste when a
-        text field waits for it, else Copy."""
-        row = Row(entry, index, self)
-        edit = RowButton("icon", icon_name="document-edit-symbolic", tooltip="Edit")
-        edit.connect("clicked", lambda *_: self.edit_entry(row))
-        if self.target is not None:
-            copy = RowButton("icon", icon_name="edit-copy-symbolic", tooltip="Copy")
-            paste = RowButton("primary", "Paste", tooltip="Paste into %s" % app_name(self.target["class"]))
-            paste.connect("clicked", lambda *_: self.paste_entry(row.index))
-            row.set_actions([edit, copy, paste])
-            row.primary = paste
-        else:
-            copy = RowButton("primary", "Copy", tooltip="Copy")
-            row.set_actions([edit, copy])
-            row.primary = copy
-        copy.connect("clicked", lambda *_: self.copy_entry(row.index))
-        row.copy_button = copy
-        row.is_target = index == self.target_index
-        row.refresh(False)
-        row.apply_clamp()
+    def build_list(self):
+        for child in self.list.get_children():
+            self.list.remove(child)
+        now = current()
+        self.day = local(now).date()
+        self.items = list_items(self.entries, now)
+        self.item_widgets, self.rows = [], []
+        for n, item in enumerate(self.items):
+            widget = self.make_item(item, n == 0, now)
+            self.item_widgets.append(widget)
+            self.list.pack_start(widget, False, False, 0)
+
+    def make_item(self, item, first, now=None):
+        if item[0] == "day":
+            return DayLabel(item[1], first)
+        row = ListRow(self.entries[item[1]], item[1], self.on_row_click, now)
+        row.set_selected(item[1] == self.selected)
+        if self.editing is not None:
+            row.set_dimmed(True)
+        if len(self.rows) <= item[1]:
+            self.rows.extend([None] * (item[1] + 1 - len(self.rows)))
+        self.rows[item[1]] = row
         return row
 
-    def refresh_actions(self):
-        """The paste target changed (a raise): rebuild the rows' buttons."""
-        self.rebuild(self.entries, keep_place=True)
+    def on_row_click(self, row):
+        if self.editing is None and not self.closing:
+            self.select(row.index)
+
+    def select(self, index, reveal=True):
+        """Select entry `index` (↑/↓ or a click): the list keeps it in view,
+        the right pane follows."""
+        if not self.entries:
+            return
+        if index != self.selected:
+            self.cancel_copy_close()  # ↩ copied the old one: stay open
+        self.selected = max(0, min(len(self.entries) - 1, index))
+        for row in self.rows:
+            if row is not None:
+                row.set_selected(row.index == self.selected)
+        self.show_detail()
+        if reveal:
+            GLib.idle_add(lambda: self.reveal_selected() or False)
+            GLib.timeout_add(60, lambda: self.reveal_selected() or False)
+        self.update_footer()
+
+    def show_detail(self):
+        entry = self.entries[self.selected] if 0 <= self.selected < len(self.entries) else None
+        self.detail.show_entry(entry, self.paste_name())
+
+    def paste_name(self):
+        """The paste target's name for the right pane's Paste; None: Copy is the primary."""
+        if self.target is None:
+            return None
+        return Apps.name(self.target["class"]) or app_name(self.target["class"])
+
+    def item_container(self, n):
+        widget = self.item_widgets[n]
+        parent = widget.get_parent()
+        return parent if isinstance(parent, Gtk.Revealer) else widget
+
+    def reveal_selected(self):
+        """Bring the selected row into view, with its day label when it opens
+        a group; the newest scrolls the list to the top."""
+        if not self.entries or ("entry", self.selected) not in self.items:
+            return
+        if self.selected == 0:
+            self.vadj.set_value(0)
+            return
+        n = self.items.index(("entry", self.selected))
+        alloc = self.item_container(n).get_allocation()
+        top, bottom = alloc.y, alloc.y + alloc.height
+        if n > 0 and self.items[n - 1][0] == "day":
+            top = self.item_container(n - 1).get_allocation().y
+        value, page = self.vadj.get_value(), self.vadj.get_page_size()
+        if top < value:
+            self.vadj.set_value(max(0, top))
+        elif bottom > value + page:
+            self.vadj.set_value(bottom - page + px(LIST_PADDING))
 
     def refresh_times(self):
+        """Every 30 s: short times age; a day change regroups the list and
+        redraws Stats."""
+        if self.closing:
+            return False
+        now = current()
+        if local(now).date() != self.day:
+            if self.editing is None:
+                self.rebuild(self.entries, keep_place=True)
+            if self.stats_lines is not None:
+                self.draw_stats()
         for row in self.rows:
-            row.refresh_time()
+            if row is not None:
+                row.refresh_time(now)
+        self.detail.refresh_time(now)
         return True
 
     def update_footer(self):
-        """What ↩ does, and esc; the editor's keys while editing."""
-        if self.editing:
-            self.set_hints([("↩", "Save"), ("⇧↩", "New line")], ("esc", "Cancel"))
-            return
-        hints = []
-        if self.entries:
-            which = "newest " if self.target_index == 0 else ""
-            if self.target is not None:
-                hints.append(("↩", "Paste %sin %s" % (which, app_name(self.target["class"]))))
-            else:
-                hints.append(("↩", "Copy newest" if self.target_index == 0 else "Copy"))
-        self.set_hints(hints, ("esc", "Close"))
-
-    def set_hints(self, hints, trailing):
-        for box in (self.hints, self.trailing_hint):
-            for child in box.get_children():
-                box.remove(child)
-        for key, text in hints:
+        """The hints for the tab and state; "N of {history-size} kept", or on
+        Stats "Counts only, never your text"."""
+        for child in self.hints.get_children():
+            self.hints.remove(child)
+        for key, text in footer_hints(self.tab, self.editing is not None, not self.entries, self.target is not None):
             self.hints.pack_start(self.hint(key, text), False, False, 0)
-        if trailing:
-            self.trailing_hint.pack_start(self.hint(*trailing), False, False, 0)
         self.hints.show_all()
-        self.trailing_hint.show_all()
+        self.footer_right.set_text(footer_text(self.tab, len(self.entries), self.size))
 
     @staticmethod
     def hint(key, text):
@@ -1498,13 +2946,8 @@ class HistoryWindow(Gtk.ApplicationWindow):
         return box
 
     def on_scrolled(self, adj):
-        scrolled = adj.get_value() > 0.5
-        if scrolled != self.header_scrolled:
-            self.header_scrolled = scrolled
-            start, end = self.header_sep.get_opacity(), 1.0 if scrolled else 0.0
-            Tween(0.12, Curve(0, 0, 1, 1), lambda e: self.header_sep.set_opacity(start + (end - start) * e))
-        if not scrolled:
-            self.hide_new_chip()
+        if adj.get_value() <= 0.5:
+            self.hide_new_chip()  # the new rows are in view
 
     # ----- live arrival (A7) --------------------------------------------------
 
@@ -1518,50 +2961,78 @@ class HistoryWindow(Gtk.ApplicationWindow):
             GLib.timeout_add(120, self.refresh_from_file)
 
     def refresh_from_file(self):
+        """New dictations on top are inserted (only their rows are built),
+        anything else rebuilds in place. Waits while an editor is open."""
         self.refresh_pending = False
         if self.editing:
             self.stale = True
             return False
         self.stale = False
+        pinned, self.pin_next = self.pin_next, False
         file = load_entries()
         change = arrival(self.entries, file)
         if change[0] == "rebuild":
-            self.rebuild(file, keep_place=True)
+            self.rebuild(file, keep_place=True, pinned=pinned)
         elif change[0] == "insert":
-            self.insert_arrivals(file, change[1], change[2])
+            self.insert_arrivals(file, change[1], change[2], pinned)
         return False
 
-    def insert_arrivals(self, file, count, keep):
+    def insert_arrivals(self, file, count, keep, pinned=False):
         """`count` new rows on top, old rows past `keep` dropped. At the top
-        of the list they slide open; scrolled down, the visible rows stay put
-        and the "N new" chip counts them."""
+        of a visible list they slide in (height 220 ms, flash 900 ms), with a
+        `Today` label when the list had none; scrolled down, the rows in view
+        stay put and the "N new" chip counts them; behind Stats, neither."""
+        now = current()
+        kept = kept_positions(self.items, keep)
+        shifted = [(k, v + count) if k == "entry" else (k, v) for k, v in (self.items[p] for p in kept)]
+        next_items = list_items(file, now)
+        splice = arrival_splice(shifted, next_items, count)
+        if splice is None or local(now).date() != self.day:
+            self.rebuild(file, keep_place=True, pinned=pinned)
+            return
+        self.cancel_copy_close()
         scrolled = self.vadj.get_value() > 0.5
-        for row in self.rows[keep:]:
-            self.list.remove(row.get_parent() if isinstance(row.get_parent(), Gtk.Revealer) else row)
-        old = self.rows[:keep]
-        for row in old:
+        animated, chip = arrival_motion(self.tab == "history", scrolled)
+        animated = animated and not self.reduce
+        for n in range(len(self.items)):
+            if n not in kept:
+                self.list.remove(self.item_container(n))
+        widgets = [self.item_widgets[p] for p in kept]
+        old_rows = [r for r in self.rows[:keep] if r is not None]
+        for row in old_rows:
             row.index += count
-        moved = 0 < self.target_index < keep
-        self.target_index = self.target_index + count if moved else 0
+        self.selected = target_after_arrival(self.selected, count, keep, pinned)
         self.entries = file
+        self.rows = [None] * count + old_rows
+        inserted, at = splice
         before = self.list.get_allocated_height()
-        added = []
-        for i, entry in enumerate(file[:count]):
-            row = self.make_row(entry, i)
-            revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
-                                    transition_duration=0 if (scrolled or self.reduce) else 220)
-            revealer.add(row)
-            self.list.pack_start(revealer, False, False, 0)
-            self.list.reorder_child(revealer, i)
-            revealer.show_all()
-            added.append((row, revealer))
-        self.rows = [r for r, _ in added] + old
-        for row in old:
-            if row.is_target != (row.index == self.target_index):
-                row.set_target(row.index == self.target_index)
-        for row, revealer in added:
-            revealer.set_reveal_child(True)
-            row.flash()
+        new_widgets = []
+        for k, item in enumerate(inserted):
+            widget = self.make_item(item, False, now)
+            if animated:
+                revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
+                                        transition_duration=220)
+                revealer.add(widget)
+                holder = revealer
+            else:
+                holder = widget
+            self.list.pack_start(holder, False, False, 0)
+            self.list.reorder_child(holder, at + k)
+            holder.show_all()
+            new_widgets.append((widget, holder))
+        self.item_widgets = widgets[:at] + [w for w, _h in new_widgets] + widgets[at:]
+        self.items = next_items
+        for n, widget in enumerate(self.item_widgets):
+            if isinstance(widget, DayLabel):
+                widget.set_first(n == 0)
+        for row in self.rows:
+            if row is not None:
+                row.set_selected(row.index == self.selected)
+        for widget, holder in new_widgets:
+            if isinstance(holder, Gtk.Revealer):
+                holder.set_reveal_child(True)
+            if animated and isinstance(widget, ListRow):
+                widget.flash()
         if scrolled:
             # Keep the visible rows where they were: move the view by what grew above them.
             def keep_view(*_):
@@ -1570,12 +3041,15 @@ class HistoryWindow(Gtk.ApplicationWindow):
                     self.vadj.set_value(self.vadj.get_value() + grown)
                 self.list.disconnect(handler)
             handler = self.list.connect("size-allocate", keep_view)
+        if chip and count > 0:
             self.new_count += count
             self.show_new_chip()
+        self.show_detail()
         self.update_footer()
 
     def show_new_chip(self):
-        self.new_chip_label.set_text("%d new" % self.new_count)
+        """"N new": 160 ms out, opacity and y −4 -> 0."""
+        self.new_chip_label.set_text(new_chip_label(self.new_count))
         if self.new_chip_shown:
             return
         self.new_chip_shown = True
@@ -1584,7 +3058,7 @@ class HistoryWindow(Gtk.ApplicationWindow):
 
         def step(e):
             self.new_chip.set_opacity(e)
-            self.new_chip.set_margin_top(int(px(44 + 8) - rise * (1 - e)))
+            self.new_chip.set_margin_top(int(px(8) - rise * (1 - e)))
         Tween(0.16, CURVE_OUT, step)
 
     def hide_new_chip(self):
@@ -1602,29 +3076,29 @@ class HistoryWindow(Gtk.ApplicationWindow):
     def scroll_to_top(self):
         start = self.vadj.get_value()
         self.hide_new_chip()
+        if self.reduce:
+            self.vadj.set_value(0)
+            return
         Tween(0.2, CURVE_STD, lambda e: self.vadj.set_value(start * (1 - e)))
-
-    def reveal(self, row):
-        """Keep a row in view (4 px of the gap around it too)."""
-        alloc = row.get_allocation()
-        parent = row.get_parent()
-        if isinstance(parent, Gtk.Revealer):
-            alloc = parent.get_allocation()
-        top, bottom = alloc.y - 4, alloc.y + alloc.height + 4
-        value, page = self.vadj.get_value(), self.vadj.get_page_size()
-        if top < value:
-            self.vadj.set_value(max(0, top))
-        elif bottom > value + page:
-            self.vadj.set_value(bottom - page)
 
     # ----- keyboard (A9 §8) -----------------------------------------------------
 
     def on_key(self, _w, event):
+        """Tab and ⇧Tab flip the tab (not under an edit, and the editor never
+        gets a tab character). On History ↩ acts on the selected entry and
+        ↑/↓ move it (also while the text has the focus); on Stats they do
+        nothing. esc closes, Ctrl+W too. While an entry is edited every other
+        key belongs to the editor (esc cancels it there)."""
         key = event.keyval
         mods = event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
                               | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK)
         if mods == Gdk.ModifierType.CONTROL_MASK and key in (Gdk.KEY_w, Gdk.KEY_W):
             self.close_animated()
+            return True
+        if key in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab, Gdk.KEY_KP_Tab) \
+                and not mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SUPER_MASK):
+            if self.editing is None:
+                self.set_tab(after_tab_key(self.tab, False))
             return True
         if self.editing:
             if key == Gdk.KEY_Escape:  # also when the field lost the focus
@@ -1633,34 +3107,35 @@ class HistoryWindow(Gtk.ApplicationWindow):
             return False  # the field has its own keys
         if mods:
             return False
-        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
-            self.activate_target()
-            return True
         if key == Gdk.KEY_Escape:
             self.close_animated()
             return True
-        if key in (Gdk.KEY_Up, Gdk.KEY_KP_Up):
-            self.move_target(-1)
+        on_history = self.tab == "history"
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
+            if on_history:
+                self.activate_target()
             return True
-        if key in (Gdk.KEY_Down, Gdk.KEY_KP_Down):
-            self.move_target(1)
+        if key in (Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_Down, Gdk.KEY_KP_Down):
+            if on_history and not self.closing:
+                self.select(move_target(self.selected, -1 if key in (Gdk.KEY_Up, Gdk.KEY_KP_Up) else 1,
+                                        len(self.entries)))
             return True
         return False
 
     def activate_target(self):
-        """↩: Paste the target row; with nowhere to paste, Copy it and close
-        500 ms after the check appears."""
-        if self.closing or self.closing_after_copy or not (0 <= self.target_index < len(self.entries)):
+        """↩: Paste the selected entry; with nowhere to paste, Copy it and
+        close 500 ms after the check appears."""
+        if self.closing or self.closing_after_copy or not (0 <= self.selected < len(self.entries)):
             return
         if self.target is not None:
-            self.paste_entry(self.target_index)
+            self.paste_entry(self.selected)
             return
         self.closing_after_copy = True
 
         def shown():
             if self.closing_after_copy:
                 self.copy_close = GLib.timeout_add(500, self.copy_close_fire)
-        self.copy_entry(self.target_index, shown)
+        self.copy_entry(self.selected, shown)
 
     def copy_close_fire(self):
         self.copy_close = None
@@ -1673,31 +3148,14 @@ class HistoryWindow(Gtk.ApplicationWindow):
             self.copy_close = None
         self.closing_after_copy = False
 
-    def move_target(self, delta):
-        if self.closing or not self.rows:
-            return
-        new = max(0, min(len(self.rows) - 1, self.target_index + delta))
-        if new == self.target_index:
-            return
-        self.rows[self.target_index].set_target(False)
-        self.target_index = new
-        row = self.rows[new]
-        row.set_target(True)
-        GLib.idle_add(lambda: self.reveal(row) or False)
-        GLib.timeout_add(60, lambda: self.reveal(row) or False)
-        self.update_footer()
-
     # ----- copy, paste, edit ------------------------------------------------------
 
     def copy_entry(self, index, shown=None):
+        """Clipboard = the raw stored text; the right pane's Copy shows Copied."""
         if self.editing or self.closing or not (0 <= index < len(self.entries)):
             return
-        copy_text(self.entries[index][1])
-        button = self.rows[index].copy_button if index < len(self.rows) else None
-        if button is not None:
-            button.show_copied(shown)
-        elif shown:
-            shown()
+        copy_text(self.entries[index].text)
+        self.detail.show_copied(shown)
 
     def paste_entry(self, index):
         """Paste (A9 §7): clipboard = the raw text, the window fades out in
@@ -1709,7 +3167,7 @@ class HistoryWindow(Gtk.ApplicationWindow):
         if self.editing or self.closing or self.target is None or not (0 <= index < len(self.entries)):
             return
         target = self.target
-        text = self.entries[index][1]
+        text = self.entries[index].text
         self.closing = self.pasting = True
         # Hiding the last window must not end the app before the keystroke.
         self.app.hold()
@@ -1763,34 +3221,32 @@ class HistoryWindow(Gtk.ApplicationWindow):
             copy_text(saved)
         GLib.idle_add(self.app.quit)
 
-    def edit_entry(self, row):
-        """A3 edit: the row's text becomes a field, its actions Cancel and
-        Save, the other rows dim, the footer shows the editor's keys."""
-        if self.editing or self.closing or row not in self.rows:
+    def edit_entry(self):
+        """Edit: the right pane's text becomes a field, its actions Save and
+        Cancel, the other list rows and both header controls go to 40 % and
+        take no clicks, the footer shows the editor's keys."""
+        if self.editing or self.closing or self.tab != "history" or not (0 <= self.selected < len(self.entries)):
             return
         self.cancel_copy_close()
         self.dismiss_toast()
-        cancel = RowButton("ghost", "Cancel")
-        cancel.connect("clicked", lambda *_: self.finish_edit(False))
-        save = RowButton("primary", "Save")
-        save.connect("clicked", lambda *_: self.finish_edit(True))
-        field = EditField(row.entry[1])
+        entry = self.entries[self.selected]
+        field = EditField(entry.text)
         field.view.connect("key-press-event", self.on_field_key)
-        self.editing = (row.entry, field, row)
-        row.enter_edit(field, [cancel, save])
-        for other in self.rows:
-            if other is not row:
-                other.set_dimmed(True)
-            other.refresh(True)
+        self.editing = (entry, field)
+        self.detail.begin_edit(field)
+        for row in self.rows:
+            if row is not None and row.index != self.selected:
+                row.set_dimmed(True)
+        self.tabs.set_inert(True)
+        self.ranges.set_inert(True)
         self.update_footer()
         field.view.grab_focus()
-        GLib.timeout_add(50, lambda: self.reveal(row) or False)
 
-    def on_field_key(self, _view, event):
+    def on_field_key(self, view, event):
         """↩ Save, ⇧↩ (or Alt+↩) a new line, esc Cancel."""
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
             if event.state & (Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.MOD1_MASK):
-                buf = _view.get_buffer()
+                buf = view.get_buffer()
                 buf.delete_selection(True, True)
                 buf.insert_at_cursor("\n")
                 return True
@@ -1807,46 +3263,53 @@ class HistoryWindow(Gtk.ApplicationWindow):
         failed write keeps the editor open (red border) so Retry can try again."""
         if not self.editing:
             return
-        entry, field, row = self.editing
+        entry, field = self.editing
         new_text = field.text.strip()
-        saved = None
-        if save and new_text and new_text != entry[1]:
+        shown = entry
+        if save and new_text and new_text != entry.text:
             self.dismiss_toast()
             if not update_history(entry, new_text):
                 field.set_failed(True)
                 self.show_toast("failed")
                 return
-            saved = new_text
-            index = self.rows.index(row)
-            self.entries[index] = entry._replace(text=new_text)
+            shown = entry._replace(text=new_text)
+            if 0 <= self.selected < len(self.entries) and self.entries[self.selected] == entry:
+                self.entries[self.selected] = shown
         elif self.toast_kind == "failed":
             self.dismiss_toast()
         self.editing = None
-        row.leave_edit(saved)
-        for other in self.rows:
-            other.set_dimmed(False)
-            other.refresh(True)
+        index = self.selected
+        if 0 <= index < len(self.rows) and self.rows[index] is not None:
+            self.rows[index].update(shown)
+        if self.actions_stale:
+            self.actions_stale = False  # raised during the edit: the Paste target changed
+        self.detail.end_edit(shown, self.paste_name())
+        for row in self.rows:
+            if row is not None:
+                row.set_dimmed(False)
+        self.tabs.set_inert(False)
+        self.ranges.set_inert(False)
         self.update_footer()
         self.set_focus(None)
-        if self.actions_stale:
-            # Raised during the edit: the Paste target changed, rebuild the buttons.
-            self.actions_stale = False
-            self.rebuild(self.entries, keep_place=True)
         if self.stale:
+            # Dictations that landed meanwhile come in now; the selection
+            # stays on the edited entry.
+            self.pin_next = True
             GLib.timeout_add(200, self.refresh_from_file)
-        if saved is not None:
-            old = entry[1]
+        if shown is not entry:
+            old = entry.text
 
             def work():
-                learned = learn_from_edit(old, saved)
-                GLib.idle_add(lambda: self.after_learn(row, learned) or False)
+                learned = learn_from_edit(old, shown.text)
+                GLib.idle_add(lambda: self.after_learn(shown, learned) or False)
             threading.Thread(target=work, daemon=True).start()
 
-    def after_learn(self, row, learned):
+    def after_learn(self, entry, learned):
         if self.closing:
             return
-        if learned and row in self.rows:
-            row.highlight_words(learned)
+        # Highlighted in the right pane while that entry is still the selected one.
+        if learned and self.detail.entry == entry and self.editing is None:
+            self.detail.highlight_words(learned)
         # A later edit's "Could not save" (and its Retry) outranks this news.
         if self.toast_kind == "failed":
             return
@@ -1864,7 +3327,8 @@ class HistoryWindow(Gtk.ApplicationWindow):
 
     def show_toast(self, kind, words=(), failed=False):
         """Saved (1.8 s), Learned + Unlearn (3.5 s, paused while hovered),
-        Could not save + Retry (6 s), Unlearned (1.8 s). In 200 ms, y +8."""
+        Could not save + Retry (6 s), Unlearned (1.8 s). In 200 ms, y +8.
+        Centred on the right pane, 12 above its action row."""
         self.dismiss_toast(animated=False)
         esc = GLib.markup_escape_text
         listed = ", ".join('<span weight="600" foreground="%s">%s</span>' % (INK, esc(w)) for w in words)
@@ -1913,9 +3377,9 @@ class HistoryWindow(Gtk.ApplicationWindow):
 
         def step(e):
             holder.set_opacity(e)
-            self.toast_slot.set_margin_bottom(int(px(32 + 12) - rise * (1 - e)))
+            self.toast_slot.set_margin_bottom(int(self.toast_bottom - rise * (1 - e)))
         Tween(0.2, CURVE_OUT, step)
-        self.hold_toast({"saved": 1.8, "unlearned": 1.8, "learned": 3.5, "failed": 6}[kind])
+        self.hold_toast(TOAST_HOLDS[kind])
 
     def hold_toast(self, seconds):
         if self.toast_hold:
@@ -1973,18 +3437,23 @@ class HistoryWindow(Gtk.ApplicationWindow):
         return monitor.get_workarea()
 
     def saved_size(self):
+        """In pixels: the saved size (design units), or the default when there
+        is none or it is under the minimum (the one-pane window's 440 x 520)."""
         try:
             with open(SIZE_FILE) as f:
                 w, h = json.load(f)
-            return px(float(w)), px(float(h))
+            saved = (float(w), float(h))
         except (OSError, ValueError, TypeError):
-            return px(DEFAULT_SIZE[0]), px(DEFAULT_SIZE[1])
+            saved = None
+        w, h = restored_size(saved)
+        return px(w), px(h)
 
     def save_size(self):
         x, y, w, h = self.card_rect()
         try:
-            os.makedirs(os.path.dirname(SIZE_FILE), exist_ok=True)
-            with open(SIZE_FILE, "w") as f:
+            os.makedirs(os.path.dirname(SIZE_FILE), mode=0o700, exist_ok=True)
+            fd = os.open(SIZE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
                 json.dump([round(w / SCALE, 1), round(h / SCALE, 1)], f)  # design units
         except OSError:
             pass
@@ -2047,6 +3516,13 @@ class HistoryWindow(Gtk.ApplicationWindow):
         else:
             self.set_accept_focus(True)
         self.show_all()
+        # A Gtk.Stack ignores a hidden child: name the tab again now that
+        # the pages are shown, or --stats opens on History's panes and an empty
+        # history shows blank panes instead of its empty state.
+        self.content.set_transition_duration(0)
+        self.content.set_visible_child_name(self.tab)
+        self.history_stack.set_visible_child_name("panes" if self.entries else "empty")
+        self.ranges.set_visible(self.tab == "stats")
         if not self.awaiting_focus:
             self.take_keys()
         if self.motion:
@@ -2104,9 +3580,9 @@ class HistoryWindow(Gtk.ApplicationWindow):
         if self.closing:
             return
         if self.editing:
-            entry, field, _row = self.editing
+            entry, field = self.editing
             # Never close over unsaved changes; esc cancels the edit first.
-            if field.text.strip() != entry[1]:
+            if field.text.strip() != entry.text:
                 self.error_bell()
                 self.cancel_copy_close()
                 return
@@ -2135,10 +3611,10 @@ class HistoryWindow(Gtk.ApplicationWindow):
         if window is not None:
             window.beep()
 
-    def raise_again(self, target):
+    def raise_again(self, target, tab):
         """A second launch: Paste now goes where the user was, the list comes
-        back to the newest, and the window takes the keys (unless a dictation
-        runs)."""
+        back to the newest, the tab asked for shows (not under an edit), and
+        the window takes the keys (unless a dictation runs)."""
         if self.pasting:
             return
         self.cancel_copy_close()
@@ -2149,6 +3625,9 @@ class HistoryWindow(Gtk.ApplicationWindow):
             self.actions_stale = True
             self.update_footer()
         self.populate()
+        new_tab = after_raise(self.tab, tab, self.editing is not None)
+        if new_tab != self.tab:
+            self.set_tab(new_tab)
         if pipeline_pid() is not None and self.editing is None:
             self.pipeline = pipeline_pid()
             self.hold_keys()
@@ -2198,11 +3677,17 @@ PROBE_SECONDS = 1.0
 
 
 class HistoryApp(Gtk.Application):
+    """One window per session: a second launch hands its command line to the
+    first (`--stats` asks for the Stats tab, anything else for History) and
+    exits."""
+
     def __init__(self):
-        super().__init__(application_id="io.github.abszar.xhisper.History")
+        super().__init__(application_id="io.github.abszar.xhisper.History",
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window = None
         self.probe = None
         self.waiting = False
+        self.asked_tab = "history"
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -2214,7 +3699,7 @@ class HistoryApp(Gtk.Application):
             pass
         settings = Gtk.Settings.get_default()
         settings.set_property("gtk-application-prefer-dark-theme", True)
-        # Selectable labels would otherwise select all their text when focused.
+        # Selectable text would otherwise select all of it when focused.
         settings.set_property("gtk-label-select-on-focus", False)
         provider = Gtk.CssProvider()
         provider.load_from_data(scaled_css().encode("utf-8"))
@@ -2231,9 +3716,15 @@ class HistoryApp(Gtk.Application):
             pass
         Gtk.Application.do_shutdown(self)
 
+    def do_command_line(self, command_line):
+        self.asked_tab = initial_tab(command_line.get_arguments()[1:])
+        self.activate()
+        return 0
+
     def do_activate(self):
         if self.waiting:
             return
+        tab = self.asked_tab
         if self.window is not None:
             # Raised by a second launch: who has the focus now (not us)?
             target = active_window()
@@ -2242,12 +3733,12 @@ class HistoryApp(Gtk.Application):
                     and target["id"] == str(own.get_xid()):
                 target = None
             if target is None:
-                self.window.raise_again(None)
+                self.window.raise_again(None, tab)
                 return
             self.probe = Probe(target)
-            self.await_probe(lambda ok: self.window.raise_again({"window": target, "editable": ok}))
+            self.await_probe(lambda ok: self.window.raise_again({"window": target, "editable": ok}, tab))
             return
-        self.await_probe(self.open_window)
+        self.await_probe(lambda ok: self.open_window(ok, tab))
 
     def await_probe(self, then):
         """Wait (at most PROBE_SECONDS) for the paste-target check, without
@@ -2270,14 +3761,15 @@ class HistoryApp(Gtk.Application):
         if check():
             GLib.timeout_add(20, check)
 
-    def open_window(self, editable):
-        self.window = HistoryWindow(self)
+    def open_window(self, editable, tab):
+        self.window = HistoryWindow(self, tab)
         self.window.return_window = LAUNCH_TARGET
         if LAUNCH_TARGET is not None and editable:
             self.window.target = LAUNCH_TARGET
-            self.window.populate()
-        log("open: paste target %s, return window %s"
-            % (LAUNCH_TARGET["class"] if (LAUNCH_TARGET and editable) else "none",
+            self.window.show_detail()
+            self.window.update_footer()
+        log("open: %s, paste target %s, return window %s"
+            % (tab, LAUNCH_TARGET["class"] if (LAUNCH_TARGET and editable) else "none",
                LAUNCH_TARGET["class"] if LAUNCH_TARGET else "none"))
         self.window.present_animated()
 
