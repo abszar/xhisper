@@ -40,7 +40,7 @@ max-recording-seconds    : 300
 # shows as Now Playing; Linux: every MPRIS player that was playing (playerctl).
 pause-media              : true
 
-# App icon on the pill (macOS for now): while you dictate, a small pocket over
+# App icon on the pill (macOS; Linux on X11): while you dictate, a small pocket over
 # the bars shows the icon of the app the text will land in, and the bars take
 # that icon's colours (grey or black icons keep the usual bars).
 pill-app-icon            : true

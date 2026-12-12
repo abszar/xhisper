@@ -11,6 +11,7 @@ from array import array
 import os
 import signal
 import subprocess
+import threading
 import time
 
 # GTK is optional: without PyGObject we degrade to desktop notifications
@@ -20,7 +21,8 @@ try:
     import gi
     gi.require_version('Gtk', '3.0')
     gi.require_version('PangoCairo', '1.0')
-    from gi.repository import Gtk, Gdk, GLib, Pango, PangoCairo
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Pango, PangoCairo
     import cairo
 except (ImportError, ValueError):
     HAS_GTK = False
@@ -73,7 +75,6 @@ SURFACE = rgb(26, 26, 26) + (0.93,)
 EDGE = (1, 1, 1, 0.08)
 INK = rgb(237, 232, 217)          # bars, chip label, learned word
 LABEL_INK = rgb(204, 199, 186)    # label, at 0.9 (Cancelled 0.62)
-CORAL = rgb(232, 115, 102)        # Failed bars
 SUCCESS = rgb(150, 200, 140)
 CHIP_FILL = {"rest": 0.12, "hover": 0.22, "pressed": 0.30}
 
@@ -332,6 +333,270 @@ def still_height(state, i):
     return None
 
 
+# ----- App icon pocket and bar colours (spec 2026-12-11-pill-app-icon) -------
+# Mirrors macos/PillPocket.swift, macos/IconPalette.swift and the pocket parts
+# of macos/PillLayout.swift (PillMotion): same numbers, pill coordinates y down.
+
+POCKET_HEIGHT = 22
+POCKET_WIDTH = 36
+POCKET_TOP_RADIUS, POCKET_TOP_RATIO = 12, 0.55
+POCKET_FILLET, POCKET_FILLET_RATIO = 7, 0.32
+POCKET_MIN_RISE = 0.5          # under this, the plain capsule
+POCKET_CENTRE_X = PAD_LEFT + BAR_BLOCK / 2  # 74
+ICON_SIZE, ICON_TOP = 22, 2
+ICON_FADE_FROM, ICON_FADE_SPAN = 6, 16      # icon opacity (rise - 6) / 16
+POCKET_DELAY, POCKET_RISE_SECONDS, POCKET_SINK_SECONDS = 0.26, 0.3, 0.2
+ICON_SWAP_SECONDS, COLOR_SECONDS, APP_POLL_SECONDS = 0.12, 0.2, 0.5
+ICON_SWAP_SCALE = 0.8
+APP_LOOK_TIMEOUT = 1  # seconds, each xdotool / xprop call
+
+INK255 = (237, 232, 217)
+CORAL255 = (232, 115, 102)
+PALETTE_COLUMNS, SAMPLE_WIDTH, SAMPLE_HEIGHT = 17, 34, 24
+
+
+def top_inset(pocket):
+    """Room above the pill in its window: the shadow margin, plus the pocket's."""
+    return SHADOW_MARGIN + (POCKET_HEIGHT if pocket else 0)
+
+
+def pill_y(window_y, inset):
+    """A y in the window to pill coordinates (the pill sits `inset` below the top)."""
+    return window_y - inset
+
+
+def pocket_path(cr, rise, width=WIDTH):
+    """The capsule plus the pocket risen `rise` above it, as one closed path:
+    round top corners and concave fillets where it meets the capsule."""
+    h = HEIGHT
+    r = h / 2
+    if rise < POCKET_MIN_RISE:
+        rounded_rect(cr, 0, 0, width, h, r)
+        return
+    rt = min(POCKET_TOP_RADIUS, rise * POCKET_TOP_RATIO)
+    rf = min(POCKET_FILLET, rise * POCKET_FILLET_RATIO)
+    left, right, y = POCKET_CENTRE_X - POCKET_WIDTH / 2, POCKET_CENTRE_X + POCKET_WIDTH / 2, -rise
+    pi = math.pi
+    cr.new_path()
+    cr.move_to(r, 0)
+    cr.arc_negative(left - rf, -rf, rf, pi / 2, 0)          # left fillet, concave
+    cr.arc(left + rt, y + rt, rt, pi, 3 * pi / 2)           # top-left corner
+    cr.arc(right - rt, y + rt, rt, -pi / 2, 0)              # top-right corner
+    cr.arc_negative(right + rf, -rf, rf, pi, pi / 2)        # right fillet, concave
+    cr.arc(width - r, r, r, -pi / 2, pi / 2)                # right cap
+    cr.arc(r, r, r, pi / 2, 3 * pi / 2)                     # left cap
+    cr.close_path()
+
+
+def icon_rect(rise, scale=1):
+    """The icon, 22 x 22 on the pocket's centre line, top at 2 - rise, scaled
+    about its centre: (x, y, w, h)."""
+    s = ICON_SIZE
+    x, y = POCKET_CENTRE_X - s / 2, ICON_TOP - rise
+    if scale == 1:
+        return (x, y, s, s)
+    inset = s * (1 - scale) / 2
+    return (x + inset, y + inset, s - 2 * inset, s - 2 * inset)
+
+
+def icon_alpha(rise):
+    return min(max((rise - ICON_FADE_FROM) / ICON_FADE_SPAN, 0), 1)
+
+
+def pocket_enabled(value):
+    """pill-app-icon / pill-app-colors: on unless set to something else than true."""
+    return not value or value == "true"
+
+
+def pocket_shows(state):
+    """Every dictation state has the pocket and the app colours; the Learned
+    notice has neither, nor has a fresh Copied pill (the text did not land in
+    that app)."""
+    return state not in ("learned", "copied")
+
+
+def uses_palette(state):
+    return state in UPDATABLE_STATES
+
+
+def is_own_app(wm_class):
+    """xhisper's own windows (the History window) never give the pill an icon."""
+    return bool(wm_class) and wm_class.lower().startswith("xhisper")
+
+
+def next_app(current, front):
+    """The window class to switch the icon to, None = keep the current one: no
+    active window, xhisper's own, or the same app."""
+    if not front or is_own_app(front) or front == current:
+        return None
+    return front
+
+
+def pocket_rise(entry_start, now, reduce):
+    """0 -> 22, once the entry is nearly done, or from now for a late icon."""
+    if reduce:
+        return Tween(POCKET_HEIGHT)
+    return Tween(0, POCKET_HEIGHT, max(entry_start + POCKET_DELAY, now), POCKET_RISE_SECONDS, CURVE_OUT)
+
+
+def exit_delay(rise, reduce):
+    """How long the exit waits for the pocket to sink first."""
+    return 0 if reduce or rise < POCKET_MIN_RISE else POCKET_SINK_SECONDS
+
+
+def icon_swap(elapsed, reduce):
+    """App switch: the old icon dips to 0.8, then the new one grows back to 1.
+    (scale, showing the old icon)."""
+    if reduce or elapsed >= 2 * ICON_SWAP_SECONDS:
+        return (1, False)
+    if elapsed < ICON_SWAP_SECONDS:
+        return (1 - (1 - ICON_SWAP_SCALE) * CURVE_STD(elapsed / ICON_SWAP_SECONDS), True)
+    return (ICON_SWAP_SCALE + (1 - ICON_SWAP_SCALE) * CURVE_STD((elapsed - ICON_SWAP_SECONDS) / ICON_SWAP_SECONDS),
+            False)
+
+
+def _round(v):
+    return int(math.floor(v + 0.5))  # Swift's .rounded(): halves away from zero (v >= 0 here)
+
+
+def sample_palette(rgba):
+    """17 bar colours, left to right, from an icon drawn into 34 x 24 straight
+    RGBA pixels (row-major bytes). None: too few coloured columns, keep ink."""
+    if len(rgba) != SAMPLE_WIDTH * SAMPLE_HEIGHT * 4:
+        return None
+    col_w = SAMPLE_WIDTH // PALETTE_COLUMNS
+    found = []
+    for c in range(PALETTE_COLUMNS):
+        bins = [[0.0, 0.0, 0.0, 0.0] for _ in range(12)]
+        seen = vivid = 0
+        for y in range(SAMPLE_HEIGHT):
+            for x in range(c * col_w, (c + 1) * col_w):
+                i = (y * SAMPLE_WIDTH + x) * 4
+                if rgba[i + 3] < 200:
+                    continue
+                seen += 1
+                r, g, b = float(rgba[i]), float(rgba[i + 1]), float(rgba[i + 2])
+                mx, mn = max(r, g, b), min(r, g, b)
+                sat = (mx - mn) / mx if mx > 0 else 0
+                if sat < 0.3 or mx < 70:
+                    continue
+                vivid += 1
+                d = mx - mn
+                if mx == r:
+                    h = math.fmod((g - b) / d, 6)
+                elif mx == g:
+                    h = (b - r) / d + 2
+                else:
+                    h = (r - g) / d + 4
+                k = int(math.floor(math.fmod(h + 6, 6) * 2)) % 12
+                w = sat * mx / 255
+                bins[k][0] += r * w
+                bins[k][1] += g * w
+                bins[k][2] += b * w
+                bins[k][3] += w
+        best = 0
+        for k in range(1, 12):
+            if bins[k][3] > bins[best][3]:
+                best = k
+        if seen > 0 and vivid / seen > 0.12:
+            r, g, b, w = bins[best]
+            found.append((r / w, g / w, b / w))
+        else:
+            found.append(None)
+    if sum(1 for f in found if f is not None) < 5:
+        return None
+
+    def nearest(c):
+        if found[c] is not None:
+            return found[c]
+        for dist in range(1, PALETTE_COLUMNS):
+            if c - dist >= 0 and found[c - dist] is not None:
+                return found[c - dist]
+            if c + dist < PALETTE_COLUMNS and found[c + dist] is not None:
+                return found[c + dist]
+        return INK255
+    filled = [nearest(c) for c in range(PALETTE_COLUMNS)]
+
+    out = []
+    for c in range(PALETTE_COLUMNS):
+        a, m, z = filled[max(c - 1, 0)], filled[c], filled[min(c + 1, PALETTE_COLUMNS - 1)]
+        col = [(a[k] + 2 * m[k] + z[k]) / 4 for k in range(3)]
+        lum = (0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2]) / 255
+        if lum < 0.6:
+            t = (0.6 - lum) / (1 - lum)
+            col = [v + (255 - v) * t for v in col]
+        out.append(tuple(_round(0.92 * col[k] + 0.08 * INK255[k]) for k in range(3)))
+    return out
+
+
+def mix_rgb(a, b, t):
+    """a at t <= 0 and b at t >= 1 exactly (Failed must be the exact coral)."""
+    if t <= 0:
+        return a
+    if t >= 1:
+        return b
+    return tuple(a[k] + (b[k] - a[k]) * t for k in range(3))
+
+
+def bar_color(frm, to, progress, palette_mix, coral_mix):
+    """One bar: ink, toward the app's colour (crossfading on an app switch) by
+    palette_mix, then toward coral by coral_mix. 0...255 channels."""
+    return mix_rgb(mix_rgb(INK255, mix_rgb(frm, to, progress), palette_mix), CORAL255, coral_mix)
+
+
+def parse_wm_class(xprop_out):
+    """`xprop WM_CLASS` -> (instance, class), (None, None) when there is none."""
+    parts = xprop_out.split("=", 1)
+    if len(parts) < 2:
+        return (None, None)
+    names = [p.strip().strip('"') for p in parts[1].split('",')]
+    names = [n for n in names if n]
+    if not names:
+        return (None, None)
+    return (names[0], names[1] if len(names) > 1 else names[0])
+
+
+def desktop_names(instance, cls):
+    """Desktop file ids to try first for a window class."""
+    out = []
+    for name in (instance, cls, (instance or "").lower(), (cls or "").lower()):
+        if name and name + ".desktop" not in out:
+            out.append(name + ".desktop")
+    return out
+
+
+def parse_xprop_cardinals(out):
+    """`xprop -notype 32c PROP` -> the list of numbers after '='."""
+    parts = out.split("=", 1)
+    if len(parts) < 2:
+        return []
+    try:
+        return [int(v) for v in parts[1].replace("\n", " ").split(",") if v.strip()]
+    except ValueError:
+        return []
+
+
+def pick_net_wm_icon(values):
+    """The largest image in a _NET_WM_ICON (w, h, w*h ARGB, ...), as
+    (w, h, straight RGBA bytes). None when there is no complete image."""
+    best = None
+    i = 0
+    while i + 2 <= len(values):
+        w, h = values[i], values[i + 1]
+        if w <= 0 or h <= 0 or i + 2 + w * h > len(values):
+            break
+        if best is None or w * h > best[0] * best[1]:
+            best = (w, h, i + 2)
+        i += 2 + w * h
+    if best is None:
+        return None
+    w, h, start = best
+    out = bytearray(w * h * 4)
+    for k, v in enumerate(values[start:start + w * h]):
+        out[4 * k:4 * k + 4] = bytes(((v >> 16) & 255, (v >> 8) & 255, v & 255, (v >> 24) & 255))
+    return (w, h, bytes(out))
+
+
 def reduce_motion():
     try:
         return not Gtk.Settings.get_default().props.gtk_enable_animations
@@ -383,10 +648,138 @@ def draw_shadow(cr, w, h, radius, alpha, blur, dy):
     cr.restore()
 
 
+def run_capped(argv):
+    """stdout of a short helper, '' when it fails or takes over a second."""
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=APP_LOOK_TIMEOUT,
+                              check=False).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def active_window():
+    """(window id, WM_CLASS instance, class) of the X11 active window, Nones
+    when there is none. Worker thread only: each call is capped at 1 s."""
+    wid = run_capped(["xdotool", "getactivewindow"]).strip()
+    if not wid.isdigit():
+        return (None, None, None)
+    instance, cls = parse_wm_class(run_capped(["xprop", "-id", wid, "WM_CLASS"]))
+    return (wid, instance, cls)
+
+
+def find_app_info(instance, cls):
+    """The desktop entry of a window class: by file name, else by StartupWMClass
+    or a desktop id that ends with the class (org.gnome.Nautilus)."""
+    for name in desktop_names(instance, cls):
+        try:
+            info = Gio.DesktopAppInfo.new(name)
+        except (TypeError, GLib.Error):
+            info = None
+        if info is not None:
+            return info
+    wanted = {n.lower() for n in (instance, cls) if n}
+    if not wanted:
+        return None
+    by_id = None
+    for info in Gio.AppInfo.get_all():
+        if not isinstance(info, Gio.DesktopAppInfo):
+            continue
+        wm = (info.get_startup_wm_class() or "").lower()
+        if wm and wm in wanted:
+            return info
+        app_id = (info.get_id() or "").lower()
+        if app_id.endswith(".desktop"):
+            app_id = app_id[:-len(".desktop")]
+        if by_id is None and (app_id in wanted or app_id.rsplit(".", 1)[-1] in wanted):
+            by_id = info
+    return by_id
+
+
+def theme_icon(theme, gicon, size):
+    if gicon is None:
+        return None
+    try:
+        info = theme.lookup_by_gicon(gicon, size, Gtk.IconLookupFlags.FORCE_SIZE)
+        return info.load_icon() if info is not None else None
+    except (GLib.Error, TypeError):
+        return None
+
+
+def net_wm_icon(wid):
+    """The window's own _NET_WM_ICON as a pixbuf, None when it has none."""
+    found = pick_net_wm_icon(parse_xprop_cardinals(
+        run_capped(["xprop", "-id", wid, "-notype", "32c", "_NET_WM_ICON"])))
+    if found is None:
+        return None
+    w, h, rgba = found
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(rgba), GdkPixbuf.Colorspace.RGB, True, 8, w, h, w * 4)
+
+
+def pixbuf_rgba(pixbuf, width, height):
+    """The pixbuf stretched into width x height straight RGBA bytes (GdkPixbuf
+    is straight alpha, which is what the sampler wants)."""
+    small = pixbuf.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
+    if small is None:
+        return b""
+    if not small.get_has_alpha():
+        small = small.add_alpha(False, 0, 0, 0)
+    data, stride = small.get_pixels(), small.get_rowstride()
+    return b"".join(bytes(data[y * stride:y * stride + width * 4]) for y in range(height))
+
+
+def load_app_look(instance, cls, wid, scale, theme_name, want_palette):
+    """(icon pixbuf at 22 x scale, 17 bar colours or None). Worker thread: its
+    own icon theme object, nothing shared with the main loop."""
+    theme = Gtk.IconTheme.new()
+    if theme_name:
+        theme.set_custom_theme(theme_name)
+    info = find_app_info(instance, cls)
+    gicon = info.get_icon() if info is not None else None
+    icon = theme_icon(theme, gicon, ICON_SIZE * scale)
+    source = theme_icon(theme, gicon, 64) if want_palette else None
+    if icon is None and wid:
+        source = net_wm_icon(wid)
+        if source is not None:
+            icon = source.scale_simple(ICON_SIZE * scale, ICON_SIZE * scale, GdkPixbuf.InterpType.HYPER)
+    palette = None
+    if want_palette and (source or icon) is not None:
+        palette = sample_palette(pixbuf_rgba(source or icon, SAMPLE_WIDTH, SAMPLE_HEIGHT))
+    return (icon, palette)
+
+
+def draw_path_shadow(cr, path, w, h, alpha, blur, dy):
+    """draw_shadow for any outline (the capsule grown into the pocket): each
+    stacked outline is the path filled and stroked `spread` wide with round
+    joins, which is the rounded rect draw_shadow inflates, for any shape."""
+    cr.save()
+    cr.new_path()
+    cr.rectangle(-SHADOW_MARGIN, -SHADOW_MARGIN - POCKET_HEIGHT, w + 2 * SHADOW_MARGIN,
+                 h + 2 * SHADOW_MARGIN + POCKET_HEIGHT)
+    path(cr)
+    cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+    cr.clip()
+    cr.set_fill_rule(cairo.FILL_RULE_WINDING)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    steps = max(2, int(blur))
+    for k in range(steps):
+        spread = blur * (1 - k / steps)
+        cr.push_group()
+        cr.translate(0, dy)
+        path(cr)
+        cr.set_source_rgba(0, 0, 0, 1)
+        cr.fill_preserve()
+        cr.set_line_width(spread)
+        cr.stroke()
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(alpha / steps * 1.6)
+    cr.restore()
+
+
 # Base class is object when GTK is missing, so the module still imports and
 # main() can fall back to notify-send.
 class WavePill(Gtk.Window if HAS_GTK else object):
-    def __init__(self, state="recording", timeout_ms=0, label=None, unlearn=None):
+    def __init__(self, state="recording", timeout_ms=0, label=None, unlearn=None, snapshot=False):
         wtype = Gtk.WindowType.TOPLEVEL if (IS_WAYLAND and HAS_LAYER_SHELL) else Gtk.WindowType.POPUP
         super().__init__(type=wtype)
         self.state = state
@@ -416,13 +809,40 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         self.heights_seconds = 0.0
         self.bar_alpha = Tween(bar_alpha(state))
         self.coral_mix = Tween(1.0 if state == "error" else 0.0)
+        # The active window's app: its icon in a pocket over the bars
+        # (pill-app-icon), its colours on the bars (pill-app-colors). X11
+        # only: on Wayland the active window cannot be read from here.
+        app_look = not self.use_layer_shell and pocket_shows(state)
+        self.icon_on = app_look and pocket_enabled(os.environ.get("XHISPER_PILL_APP_ICON"))
+        self.colors_on = app_look and pocket_enabled(os.environ.get("XHISPER_PILL_APP_COLORS"))
+        self.top_inset = top_inset(self.icon_on)
+        self.palette_mix = Tween(1.0 if self.colors_on and uses_palette(state) else 0.0)
+        self.bars_from = [INK255] * NUM_BARS
+        self.bars_to = [INK255] * NUM_BARS
+        self.bars_tween = Tween(1.0)
+        self.app_id = None
+        self.icon = None          # pixbuf, ICON_SIZE x scale
+        self.old_icon = None      # shown until the first half of a swap is over
+        self.swap_start = -math.inf
+        self.pocket = Tween(0)    # the rise, in pixels
+        self.last_app_look = -math.inf
+        self.look_busy = False
+        self.app_cache = {}       # window class -> (icon, palette)
+        try:
+            self.icon_scale = max(1, self.get_scale_factor())
+        except Exception:
+            self.icon_scale = 1
+        try:
+            self.icon_theme = Gtk.Settings.get_default().props.gtk_icon_theme_name
+        except Exception:
+            self.icon_theme = None
         self.chip_fill = Tween(CHIP_FILL["rest"])
         self.chip_hover = False
         self.chip_pressed = False
         self.pointer_inside = False
         self.last_flag_check = -1.0
         self.history_flag = os.environ.get("XHISPER_HISTORYFLAG") or None
-        self.phase = "shown"       # shown, closing, launching
+        self.phase = "shown"       # shown, sinking, closing, launching
         self.phase_from = (0.0, 1.0)
         self.phase_start = time.monotonic()
         self.close_generation = 0
@@ -449,9 +869,11 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         self.set_app_paintable(True)
         self.set_decorated(False)
         self.win_w = self.pill_width + 2 * SHADOW_MARGIN
-        self.win_h = HEIGHT + 2 * SHADOW_MARGIN
+        self.win_h = HEIGHT + SHADOW_MARGIN + self.top_inset
         self.set_size_request(self.win_w, self.win_h)
-        self.shadow_cache = None
+        self.shadow_cache = {}
+        if snapshot:
+            return
 
         if self.use_layer_shell:
             # Wayland: layer-shell anchors the window at bottom-center
@@ -472,7 +894,7 @@ class WavePill(Gtk.Window if HAS_GTK else object):
             monitor = monitor or display.get_primary_monitor() or display.get_monitor(0)
             area = monitor.get_workarea()
             self.rest_x = area.x + (area.width - self.pill_width) // 2 - SHADOW_MARGIN
-            self.rest_y = area.y + area.height - BOTTOM_GAP - HEIGHT - SHADOW_MARGIN
+            self.rest_y = area.y + area.height - BOTTOM_GAP - HEIGHT - self.top_inset
         self.place(*self.pose(time.monotonic()))
 
         self.connect('draw', self.on_draw)
@@ -528,7 +950,14 @@ class WavePill(Gtk.Window if HAS_GTK else object):
 
     @property
     def leaving(self):
+        """Leaving: it takes no hand-off and starts no second close."""
         return self.phase != "shown"
+
+    @property
+    def chip_live(self):
+        """The chip takes hover and clicks while the pill stands: shown, and
+        during the pocket's sink (a click there rises into History)."""
+        return self.phase in ("shown", "sinking")
 
     def holds_under_pointer(self):
         """No sound / Failed / Learned wait for the pointer to leave. A dictation
@@ -558,6 +987,8 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         self.heights_seconds = heights
         self.bar_alpha = self.bar_alpha.retarget(bar_alpha(next_state), t, alpha)
         self.coral_mix = self.coral_mix.retarget(1.0 if next_state == "error" else 0.0, t, alpha)
+        self.palette_mix = self.palette_mix.retarget(1.0 if self.colors_on and uses_palette(next_state) else 0.0,
+                                                     t, alpha)
         self.state = next_state
         self.set_label((STATE_LABELS.get(next_state, next_state), next_state in WAVE_STATES,
                         label_alpha(next_state)), t)
@@ -593,11 +1024,32 @@ class WavePill(Gtk.Window if HAS_GTK else object):
             GLib.timeout_add(400, self.start_close)
             return False
         t = time.monotonic()
+        rise = self.pocket.value(t) if self.icon_on else 0
+        delay = exit_delay(rise, self.reduce)
+        if delay <= 0:
+            # Hold the pocket where it is: one still waiting to rise must not
+            # come up while the pill leaves.
+            self.pocket = Tween(rise)
+            self.start_exit()
+            return False
+        # Sink the pocket first, then the usual exit. The chip stays live
+        # meanwhile; phase_start is kept, so the pill stands in its entry pose.
+        self.phase = "sinking"
+        self.pocket = self.pocket.retarget(0, t, delay, CURVE_IN)
+
+        def exit_after_sink():
+            if self.phase == "sinking":  # a chip click during the sink rose into History instead
+                self.start_exit()
+            return False
+        GLib.timeout_add(max(1, int(delay * 1000)), exit_after_sink)
+        return False
+
+    def start_exit(self):
+        t = time.monotonic()
         self.phase_from = self.pose(t)
         self.phase, self.phase_start = "closing", t
         self.update_input_shape()
         GLib.timeout_add(int(EXIT_SECONDS * 1000), lambda: Gtk.main_quit() or False)
-        return False
 
     # ----- pointer -----------------------------------------------------------
 
@@ -606,13 +1058,13 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         window = self.get_window()
         if window is None:
             return
-        hit = self.hit if (self.show_chip and not self.leaving) else None
+        hit = self.hit if (self.show_chip and self.chip_live) else None
         if hit == self.input_hit:
             return
         self.input_hit = hit
         region = cairo.Region()
         if hit:
-            region = cairo.Region(cairo.RectangleInt(int(hit[0] + SHADOW_MARGIN), int(hit[1] + SHADOW_MARGIN),
+            region = cairo.Region(cairo.RectangleInt(int(hit[0] + SHADOW_MARGIN), int(hit[1] + self.top_inset),
                                                      int(math.ceil(hit[2])), int(hit[3])))
         self.input_shape_combine_region(region)
 
@@ -625,9 +1077,9 @@ class WavePill(Gtk.Window if HAS_GTK else object):
             return
         if self.cur_pos is None:
             return  # layer-shell: no global pointer position on Wayland
-        x, y = px - self.cur_pos[0] - SHADOW_MARGIN, py - self.cur_pos[1] - SHADOW_MARGIN
+        x, y = px - self.cur_pos[0] - SHADOW_MARGIN, pill_y(py - self.cur_pos[1], self.top_inset)
         self.pointer_inside = 0 <= x <= self.pill_width and 0 <= y <= HEIGHT
-        self.set_chip_hover(self.show_chip and not self.leaving and in_rect(self.hit, x, y))
+        self.set_chip_hover(self.show_chip and self.chip_live and in_rect(self.hit, x, y))
 
     def set_chip_hover(self, hover):
         if hover == self.chip_hover:
@@ -641,8 +1093,8 @@ class WavePill(Gtk.Window if HAS_GTK else object):
             window.set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer") if hover else None)
 
     def on_press(self, _widget, event):
-        x, y = event.x - SHADOW_MARGIN, event.y - SHADOW_MARGIN
-        if event.button != 1 or not self.show_chip or self.leaving or not in_rect(self.hit, x, y):
+        x, y = event.x - SHADOW_MARGIN, pill_y(event.y, self.top_inset)
+        if event.button != 1 or not self.show_chip or not self.chip_live or not in_rect(self.hit, x, y):
             return False
         self.chip_pressed = True
         self.chip_fill = Tween(CHIP_FILL["pressed"])  # pressed is instant
@@ -657,7 +1109,7 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         return True
 
     def on_release(self, _widget, _event):
-        if not self.chip_pressed or self.leaving:
+        if not self.chip_pressed or not self.chip_live:
             return False
         self.chip_pressed = False
         self.chip_fill = self.chip_fill.retarget(CHIP_FILL["hover" if self.chip_hover else "rest"],
@@ -682,6 +1134,10 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         except OSError:
             pass
         t = time.monotonic()
+        if self.phase == "sinking":
+            # The rise does not sink: the pocket fades with the pill from where
+            # it stands (the pending exit sees "launching" and skips).
+            self.pocket = Tween(self.pocket.value(t))
         self.phase_from = self.pose(t)
         self.phase, self.phase_start = "launching", t
         self.update_input_shape()
@@ -717,12 +1173,92 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         self.queue_draw()
         return False
 
+    # ----- app ---------------------------------------------------------------
+
+    def follow_app(self, t):
+        """Look at the active window: at once, then every 0.5 s while the
+        dictation runs (a final state looks once). The look runs in a thread,
+        so the pill never waits for it: the pocket rises when the icon arrives."""
+        if not (self.icon_on or self.colors_on) or self.state == "copied" or self.look_busy:
+            return
+        if self.last_app_look > -math.inf:
+            if t - self.last_app_look < APP_POLL_SECONDS or self.state not in UPDATABLE_STATES or self.leaving:
+                return
+        self.last_app_look = t
+        self.look_busy = True
+        known = set(self.app_cache)
+        args = (self.icon_scale, self.icon_theme, self.colors_on)
+
+        def work():
+            wid, instance, cls = active_window()
+            look = None
+            if cls and cls not in known and not is_own_app(cls):
+                try:
+                    look = load_app_look(instance, cls, wid, *args)
+                except Exception:
+                    look = (None, None)
+            GLib.idle_add(self.on_app_look, cls, look)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_app_look(self, cls, look):
+        self.look_busy = False
+        if look is not None:
+            self.app_cache[cls] = look
+        nxt = next_app(self.app_id, cls)
+        if nxt is not None and nxt in self.app_cache:
+            self.set_app(nxt, time.monotonic(), animated=True)
+        return False
+
+    def set_app(self, cls, t, animated):
+        """Show that app's icon: the first one rises with the entry, a later one
+        swaps (old icon dips, new grows), an app without one sinks the pocket.
+        The bars take its colours (ink when it has none). Not animated (the
+        snapshot): the pocket stands up and the colours change at once."""
+        if is_own_app(cls):
+            return
+        self.app_id = cls
+        image, palette = self.app_cache.get(cls, (None, None))
+        still = self.reduce or not animated
+        if self.colors_on:
+            self.set_bars(palette or [INK255] * NUM_BARS, t, still)
+        if not self.icon_on:
+            return
+        if image is None:
+            # Sink with the old icon still in it.
+            if self.icon is not None and self.pocket.to > 0:
+                self.pocket = Tween(0) if still else self.pocket.retarget(0, t, POCKET_SINK_SECONDS, CURVE_IN)
+            return
+        if self.icon is None:
+            self.icon = image
+            self.pocket = Tween(POCKET_HEIGHT) if still else pocket_rise(self.phase_start, t, self.reduce)
+        elif self.pocket.to == 0:
+            # Sunk for an app without icon: rise again from where it is.
+            self.icon = image
+            self.pocket = Tween(POCKET_HEIGHT) if still else self.pocket.retarget(
+                POCKET_HEIGHT, t, POCKET_RISE_SECONDS, CURVE_OUT)
+        else:
+            self.old_icon = None if still else self.icon
+            self.icon = image
+            self.swap_start = -math.inf if still else t
+
+    def set_bars(self, target, t, still):
+        """Crossfade from the colours on screen now to `target`, starting when
+        the swapping icon turns over."""
+        if still:
+            self.bars_from = self.bars_to = list(target)
+            self.bars_tween = Tween(1.0)
+            return
+        p = self.bars_tween.value(t)
+        self.bars_from = [mix_rgb(self.bars_from[i], self.bars_to[i], p) for i in range(NUM_BARS)]
+        self.bars_to = list(target)
+        self.bars_tween = Tween(0.0, 1.0, t + ICON_SWAP_SECONDS, COLOR_SECONDS)
+
     # ----- animation ---------------------------------------------------------
 
     def pose(self, t):
         """(offset down from rest, opacity) for the current phase."""
         elapsed = t - self.phase_start
-        if self.phase == "shown":
+        if self.phase in ("shown", "sinking"):
             slide = 0 if self.reduce else ENTRY_SLIDE * (1 - CURVE_OUT(elapsed / ENTRY_SECONDS))
             return slide, CURVE_OUT(elapsed / ENTRY_FADE_SECONDS)
         offset, alpha = self.phase_from
@@ -788,6 +1324,7 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         if self.state == "recording" and not self.leaving:
             self.sample_level(t)
         self.check_history_flag(t)
+        self.follow_app(t)
         self.poll_pointer()
         self.update_input_shape()
         self.place(*self.pose(t))
@@ -811,16 +1348,26 @@ class WavePill(Gtk.Window if HAS_GTK else object):
 
     # ----- drawing -----------------------------------------------------------
 
-    def shadows(self):
-        """The two shadows (ambient 0 6 18, contact 0 1 2), drawn once."""
-        if self.shadow_cache is None:
-            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, self.win_w, self.win_h)
-            cr = cairo.Context(surface)
-            cr.translate(SHADOW_MARGIN, SHADOW_MARGIN)
+    def shadows(self, rise=0):
+        """The two shadows (ambient 0 6 18, contact 0 1 2), drawn once for the
+        plain capsule and once for the full pocket; the 0.3 s rise and 0.2 s
+        sink between them are drawn live."""
+        key = 0 if rise < POCKET_MIN_RISE else (POCKET_HEIGHT if rise >= POCKET_HEIGHT else None)
+        if key is not None and key in self.shadow_cache:
+            return self.shadow_cache[key]
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, self.win_w, self.win_h)
+        cr = cairo.Context(surface)
+        cr.translate(SHADOW_MARGIN, self.top_inset)
+        if key == 0:
             draw_shadow(cr, self.pill_width, HEIGHT, HEIGHT / 2, 0.32, 18, 6)
             draw_shadow(cr, self.pill_width, HEIGHT, HEIGHT / 2, 0.30, 2, 1)
-            self.shadow_cache = surface
-        return self.shadow_cache
+        else:
+            path = lambda c: pocket_path(c, rise, self.pill_width)
+            draw_path_shadow(cr, path, self.pill_width, HEIGHT, 0.32, 18, 6)
+            draw_path_shadow(cr, path, self.pill_width, HEIGHT, 0.30, 2, 1)
+        if key is not None:
+            self.shadow_cache[key] = surface
+        return surface
 
     def on_draw(self, _widget, cr):
         cr.set_operator(cairo.OPERATOR_SOURCE)
@@ -834,21 +1381,25 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         return False
 
     def draw_pill(self, cr, a, t):
-        cr.set_source_surface(self.shadows(), 0, 0)
+        rise = self.pocket.value(t) if self.icon_on else 0
+        cr.set_source_surface(self.shadows(rise), 0, 0)
         cr.paint_with_alpha(a)
         # Everything else is drawn at full strength in a group, then faded as one.
         cr.push_group()
-        cr.translate(SHADOW_MARGIN, SHADOW_MARGIN)
+        cr.translate(SHADOW_MARGIN, self.top_inset)
         w, h = self.pill_width, HEIGHT
         cy = h / 2
-        rounded_rect(cr, 0, 0, w, h, h / 2)
-        cr.set_source_rgba(*SURFACE)
-        cr.fill()
-        # 1 px inner edge: keeps the capsule readable over dark apps.
-        rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, (h - 1) / 2)
-        cr.set_source_rgba(*EDGE)
-        cr.set_line_width(1)
-        cr.stroke()
+        if rise < POCKET_MIN_RISE:
+            rounded_rect(cr, 0, 0, w, h, h / 2)
+            cr.set_source_rgba(*SURFACE)
+            cr.fill()
+            # 1 px inner edge: keeps the capsule readable over dark apps.
+            rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, (h - 1) / 2)
+            cr.set_source_rgba(*EDGE)
+            cr.set_line_width(1)
+            cr.stroke()
+        else:
+            self.draw_pocket_body(cr, rise, t)
 
         if self.learned:
             self.draw_notice(cr, cy)
@@ -871,15 +1422,45 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         cr.pop_group_to_source()
         cr.paint_with_alpha(a)
 
+    def draw_pocket_body(self, cr, rise, t):
+        """The capsule grown into the pocket (fill, 1 px inner edge), and the
+        app's icon in it."""
+        pocket_path(cr, rise, self.pill_width)
+        cr.set_source_rgba(*SURFACE)
+        cr.fill_preserve()
+        # 2 wide, clipped to the outline: its inner half is the 1 px edge.
+        cr.save()
+        cr.clip_preserve()
+        cr.set_source_rgba(*EDGE)
+        cr.set_line_width(2)
+        cr.stroke()
+        cr.restore()
+        alpha = icon_alpha(rise)
+        if alpha <= 0 or self.icon is None:
+            return
+        scale, old = icon_swap(max(0, t - self.swap_start), self.reduce)
+        if not old:
+            self.old_icon = None
+        image = self.old_icon if (old and self.old_icon is not None) else self.icon
+        x, y, iw, ih = icon_rect(rise, scale)
+        cr.save()
+        cr.translate(x, y)
+        cr.scale(iw / image.get_width(), ih / image.get_height())
+        Gdk.cairo_set_source_pixbuf(cr, image, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_GOOD)
+        cr.paint_with_alpha(alpha)
+        cr.restore()
+
     def draw_bars(self, cr, t, cy):
-        mix = self.coral_mix.value(t)
-        color = [INK[k] + (CORAL[k] - INK[k]) * mix for k in range(3)]
+        progress, palette, coral = self.bars_tween.value(t), self.palette_mix.value(t), self.coral_mix.value(t)
+        alpha = self.bar_alpha.value(t)
         for i in range(NUM_BARS):
+            color = bar_color(self.bars_from[i], self.bars_to[i], progress, palette, coral)
             bh = self.bar_height(i, t)
             bx = PAD_LEFT + i * (BAR_WIDTH + BAR_GAP)
-            rounded_rect(cr, bx, cy - bh / 2, BAR_WIDTH, bh, min(BAR_RADIUS, bh / 2), new=(i == 0))
-        cr.set_source_rgba(color[0], color[1], color[2], self.bar_alpha.value(t))
-        cr.fill()
+            rounded_rect(cr, bx, cy - bh / 2, BAR_WIDTH, bh, min(BAR_RADIUS, bh / 2))
+            cr.set_source_rgba(color[0] / 255, color[1] / 255, color[2] / 255, alpha)
+            cr.fill()
 
     def draw_labels(self, cr, t, cy):
         """The label, crossfading with a 4 px lift when it changes."""
@@ -1149,9 +1730,32 @@ def kill_existing():
 
 
 
+def snapshot(state, path, app, label, unlearn):
+    """0 when the PNG was written. `app` is a window class (the active window
+    when None)."""
+    pill = WavePill(state=state, label=label, unlearn=unlearn, snapshot=True)
+    if app:
+        wid, instance, cls = None, app.lower(), app
+    else:
+        wid, instance, cls = active_window()
+    if (pill.icon_on or pill.colors_on) and cls and not is_own_app(cls):
+        pill.app_cache[cls] = load_app_look(instance, cls, wid, 2, pill.icon_theme, pill.colors_on)
+        pill.set_app(cls, time.monotonic(), animated=False)
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, pill.win_w * 2, pill.win_h * 2)
+    cr = cairo.Context(surface)
+    cr.scale(2, 2)
+    pill.draw_pill(cr, 1.0, time.monotonic())
+    try:
+        surface.write_to_png(path)
+    except (OSError, cairo.Error):
+        return 1
+    return 0
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: xhisper-notify <state> [--timeout MS] [--label TEXT] [--unlearn WORD,...]", file=sys.stderr)
+        print("       xhisper-notify <state> --snapshot FILE.png [--app WM_CLASS]   (draw once, no window)", file=sys.stderr)
         print("States: recording, transcribing, editing, done, silent, error, cancelled, learned, hide", file=sys.stderr)
         sys.exit(1)
 
@@ -1175,6 +1779,18 @@ def main():
         idx = sys.argv.index("--unlearn")
         if idx + 1 < len(sys.argv):
             unlearn = [w for w in sys.argv[idx + 1].split(",") if w]
+
+    # Developer aid: draw that pill once into a PNG (2x), pocket fully up when
+    # the app has an icon. No window, no pid file, no signal to the live pill.
+    if "--snapshot" in sys.argv:
+        idx = sys.argv.index("--snapshot")
+        if idx + 1 >= len(sys.argv) or not HAS_GTK:
+            sys.exit(2)
+        app = None
+        if "--app" in sys.argv:
+            k = sys.argv.index("--app")
+            app = sys.argv[k + 1] if k + 1 < len(sys.argv) else None
+        sys.exit(snapshot(state, sys.argv[idx + 1], app, label, unlearn))
 
     # A later stage of a dictation goes to the pill already on screen. It is
     # handed over in a file, then SIGUSR1; the pill installs its handler before
