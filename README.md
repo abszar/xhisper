@@ -29,6 +29,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 - **Custom STT/LLM endpoints** — Use Groq's API by default, or point to any OpenAI-compatible endpoint — local Whisper servers, Ollama, vLLM, or any other provider
 - **Smart spacing** — A dictation pasted right after a word or a full stop gets a leading space, so two dictations in a row never glue together ("goes.Ok"). Only the one character before the cursor is read. Where an app does not expose its text (cmux), xhisper remembers the end of its own last paste into that app for two minutes instead. `smart-spacing : false` turns it off
 - **Clipboard preservation** — Your clipboard content is saved before transcription and restored after pasting
+- **Clipboard fallback (macOS)** — When no text field has the focus (the desktop, a Finder window, a web page with nothing clicked), nothing is pasted: the dictation stays in the clipboard and the pill says "Copied. Paste it anywhere". Where xhisper cannot tell, it pastes as before. `clipboard-when-no-field : false` turns it off
 - **Clipboard manager cleanup** — Automatically removes xhisper's temporary clipboard entries from CopyQ history
 - **Private by default** — The recording, the log of everything you dictated, and the request sent to the LLM live in a 0700 directory under `$XDG_RUNTIME_DIR`, never in world-readable `/tmp`. API keys are handed to `curl` over stdin so they never appear in `ps`
 
@@ -63,6 +64,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 | Background video / music paused while recording, resumed after (`pause-media`) | ⏳ `playerctl` (MPRIS) branch written, untested | ✅ Now Playing through MediaRemote inside Apple-signed perl (`Xhisper media`); a YouTube tab in Chrome paused and resumed around a toggle recording, 2026-10-19 |
 | Paste keyboard repaired after a suspend left it detached | ✅ X11 (device floated with `xinput disable`: caught and daemon restarted, 2026-10-16) | — not needed (Cmd+V goes through Xhisper.app, no uinput device) |
 | Pill shows the app you dictate into: its icon in a pocket over the bars, the bars in the icon's colours (`pill-app-icon`, `pill-app-colors`) | ⏳ needs porting (prompt in docs/superpowers/plans/2026-12-11-pill-app-icon.md, Task 7) | ✅ verified 2026-12-11 (Claude, Chrome, iTerm, TextEdit; app switch, Cancelled, No sound, Failed, config keys, click-through) |
+| No text field focused: the dictation stays in the clipboard, pill says "Copied. Paste it anywhere" (`clipboard-when-no-field`) | ⏳ needs porting (prompt in docs/superpowers/plans/2026-12-11-clipboard-fallback.md, Task 6) | ⏳ built, selftested; not checked on screen yet |
 
 Developers and agents: after any change, say whether the other platform needs work (see CLAUDE.md, "Cross-platform parity") and keep this table current.
 
@@ -278,7 +280,7 @@ and save (Enter saves, Shift+Enter adds a line); a toast confirms, and new
 dictations appear at the top while the window is open. On Linux the window is
 still a single list (Copy, Edit and Paste on each entry, ↑/↓ and Enter the
 same); the two tabs are not ported there yet. The Recording and No sound pills (on macOS
-also Failed and Cancelled) carry a **History** chip: clicking it while recording
+also Failed, Cancelled and Copied) carry a **History** chip: clicking it while recording
 stops listening (like a cancel) and the pill slides into the history window. Kept: the last
 `history-size` dictations (default 20, `0` keeps none) in
 `~/.local/state/xhisper/history.jsonl`, readable only by you, each with the app
@@ -286,7 +288,7 @@ it was pasted into. **Edit** fixes a dictation in place and learns the words you
 
 **Stats (macOS):** `xhisper --stats`, the menu bar's **Stats** item, or Tab in
 the History window shows how much you dictate over the last 7 days, 30 days or
-all time: the words pasted, how long you spoke and how long typing them would
+all time: the words pasted (or left in the clipboard when no text field had the focus), how long you spoke and how long typing them would
 have taken (at `typing-wpm` words a minute, default 40), a bar per day (per
 week for All; hover one for its numbers), your dictations, words a minute and
 the usual time from stop to paste, the apps you dictate into, what xhisper did
@@ -318,6 +320,7 @@ An animated wave pill overlay slides up from the bottom of your screen showing t
 - **Done** — the pill fades out once the text is pasted
 - **No sound** / **Failed** — nothing was recorded, or a step failed; run `xhisper --log` for the details. No sound keeps the **History** chip and stays up while your pointer is over it (on macOS, Failed too)
 - **Cancelled** — you pressed Escape (on macOS with a **History** chip)
+- **Copied. Paste it anywhere** (macOS) — no text field had the focus, so nothing was pasted and the dictation waits in the clipboard; keeps the **History** chip and stays up while your pointer is over it
 - **Learned: WORD** — a correction you made taught xhisper a new word; click **Unlearn** to undo it
 
 ```sh
