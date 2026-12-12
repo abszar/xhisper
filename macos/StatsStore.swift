@@ -31,10 +31,12 @@ enum StatsStore {
 
     /// nil: not a JSON object, no readable time, unknown event, or a dictation
     /// with no known outcome. Only the keys below are read (no `text` exists).
-    static func parse(_ line: Substring) -> StatsLine? {
+    /// `dates`: the stamp parser, HistoryStore's shared (main thread) one by default.
+    static func parse(_ line: Substring, dates: DateFormatter? = nil) -> StatsLine? {
         guard !line.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              let stamp = obj["time"] as? String, let date = HistoryStore.date(stamp),
+              let stamp = obj["time"] as? String,
+              let date = dates.map({ $0.date(from: stamp) }) ?? HistoryStore.date(stamp),
               let event = obj["event"] as? String, events.contains(event) else { return nil }
         var outcome: StatsOutcome?
         if event == "dictation" {
@@ -50,10 +52,12 @@ enum StatsStore {
                          count: integer(obj["count"]))
     }
 
-    /// File order; nothing when the file cannot be read.
+    /// File order; nothing when the file cannot be read. Safe on any thread
+    /// (its own date parser): the window loads off the main thread.
     static func load(_ path: String) -> [StatsLine] {
         guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
-        return s.split(separator: "\n").compactMap(parse)
+        let dates = HistoryStore.makeParser()
+        return s.split(separator: "\n").compactMap { parse($0, dates: dates) }
     }
 
     /// A finite JSON number ≥ 0; nil for null, a boolean, a string, a negative.

@@ -124,6 +124,10 @@ check(Config.load("/nonexistent/xhisperrc") == "", "config: unreadable file is e
 // history-size as xhisper.sh uses it: 20 when absent, else the number, anything else 0 (off).
 check(Config.historySize(in: "") == 20 && Config.historySize(in: rc) == 30, "history-size: default 20, set value")
 check(Config.historySize(in: "history-size : 0") == 0 && Config.historySize(in: "history-size : lots") == 0 && Config.historySize(in: "history-size :") == 0, "history-size: 0, not a number, empty")
+// typing-wpm (Stats sub line): a positive whole number, anything else 40.
+check(Config.typingWPM(in: "") == 40 && Config.typingWPM(in: rc) == 60 && Config.typingWPM(in: "typing-wpm : 75") == 75, "typing-wpm: default 40, set value")
+check(Config.typingWPM(in: "typing-wpm : 0") == 40 && Config.typingWPM(in: "typing-wpm : -5") == 40 && Config.typingWPM(in: "typing-wpm : fast") == 40
+      && Config.typingWPM(in: "typing-wpm :") == 40 && Config.typingWPM(in: "typing-wpm : 50.5") == 40, "typing-wpm: not a positive whole number is 40")
 
 // List display lines (design A9 section 8, "Lists").
 func lines(_ t: String) -> [String] { HistoryStore.displayLines(t).map { ($0.bullet ?? "~") + "|" + $0.text } }
@@ -402,6 +406,12 @@ check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--stats"], env
       "snapshot: --stats refused without XHISPER_STATS_FILE")
 check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--stats"], env: snapEnv.merging(["XHISPER_STATS_FILE": "/tmp/s.jsonl"]) { $1 })
       == .run(file: "/tmp/a.png", now: nil), "snapshot: --stats with both fixtures")
+// `--range 7|30|all` picks the Stats range of a snapshot; 30 days without it.
+check(TabLogic.range(args: ["--snapshot", "/tmp/a.png", "--range", "7"]) == .week && TabLogic.range(args: ["--range", "all"]) == .all
+      && TabLogic.range(args: ["--range", "30"]) == .month && TabLogic.range(args: ["--stats"]) == .month, "snapshot: --range")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--range", "90"], env: snapEnv) == .usage
+      && HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--range"], env: snapEnv) == .usage, "snapshot: bad or missing --range")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--range", "all"], env: snapEnv) == .run(file: "/tmp/a.png", now: nil), "snapshot: --range all")
 check(HistoryLayout.toastHold(.saved) == 1.8 && HistoryLayout.toastHold(.learned) == 3.5
       && HistoryLayout.toastHold(.failed) == 6 && HistoryLayout.toastHold(.unlearned) == 1.8, "toast holds")
 let hlText = "Kubernetes and kubernetes, Kubernetes-ready; notKubernetes Kubernetes2 Kubernetes."
@@ -664,6 +674,22 @@ try? (0..<20_000).map { L(String(format: "2026-12-%02dT09:%02d:%02d+0100", $0 % 
 let bigStart = Date()
 let big = StatsStore.load(bigFile)
 check(big.count == 20_000 && big[19_999].words == 19_999 % 50 && Date().timeIntervalSince(bigStart) < 20, "20 000 lines load")
+// The window loads off the main thread: each load has its own date parser.
+var parallel = [[StatsLine]](repeating: [], count: 4)
+let parallelLock = NSLock()
+DispatchQueue.concurrentPerform(iterations: 4) { i in
+    let lines = StatsStore.load(bigFile)
+    parallelLock.lock(); parallel[i] = lines; parallelLock.unlock()
+}
+check(parallel.allSatisfy { $0 == big }, "loads on several threads agree")
+// The snapshot fixture: every line reads, counts only.
+let fixturePath = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("fixtures/stats.jsonl").path
+let fixtureText = (try? String(contentsOfFile: fixturePath, encoding: .utf8)) ?? ""
+let fixture = StatsStore.load(fixturePath)
+check(fixture.count > 150 && fixture.count == fixtureText.split(separator: "\n").count && !fixtureText.contains("\"text\""), "fixture: every line reads, no text")
+let fixtureAll = StatsSummary.make(fixture, range: .all, now: fri, calendar: paris)
+check(fixtureAll.weeks == 26 && fixtureAll.apps.count == 5 && fixtureAll.apps.last?.key == "" && fixtureAll.languages.map { $0.key }.contains("Arabic")
+      && fixtureAll.silent > 0 && fixtureAll.failed > 0 && fixtureAll.learned > 0, "fixture: 26 weeks, four apps and Other, every block")
 check(StatsStore.defaultPath(env: ["XHISPER_STATS_FILE": "/x/s.jsonl"]) == "/x/s.jsonl" && StatsStore.defaultPath(env: ["XDG_STATE_HOME": "/s"]) == "/s/xhisper/stats.jsonl", "stats path")
 check(StatsStore.defaultPath(env: ["XHISPER_STATS_FILE": "", "XDG_STATE_HOME": ""]).hasSuffix("/.local/state/xhisper/stats.jsonl"), "stats path: empty variables count as unset")
 
@@ -722,8 +748,11 @@ check(StatsFormat.duration(seconds: 42) == "42 s" && StatsFormat.duration(second
 check(StatsFormat.duration(seconds: 3540) == "59 min" && StatsFormat.duration(seconds: 3570) == "1 h 0 min" && StatsFormat.duration(seconds: 5000) == "1 h 23 min", "minutes and hours")
 check(StatsFormat.headline(words: 12345, range: .month, weeks: 0) == "12,345 words in the last 30 days" && StatsFormat.headline(words: 1, range: .week, weeks: 0) == "1 word in the last 7 days", "headline")
 check(StatsFormat.headline(words: 500, range: .all, weeks: 26) == "500 words in 26 weeks" && StatsFormat.headline(words: 500, range: .all, weeks: 1) == "500 words in 1 week", "headline: all")
-check(StatsFormat.subline(seconds: 5000, words: 12000, typingWPM: 40) == "Said in 1 h 23 min. Typing them would have taken about 5 h 0 min.", "sub line")
-check(StatsFormat.subline(seconds: 60, words: 80, typingWPM: 0) == "Said in 1 min. Typing them would have taken about 2 min.", "typing-wpm 0 counts as 40")
+// A duration never breaks across lines: its spaces are no-break spaces.
+func nb(_ s: String) -> String { s.replacingOccurrences(of: "\u{00A0}", with: " ") }
+check(nb(StatsFormat.subline(seconds: 5000, words: 12000, typingWPM: 40)) == "Said in 1 h 23 min. Typing them would have taken about 5 h 0 min.", "sub line")
+check(StatsFormat.subline(seconds: 5000, words: 12000, typingWPM: 40).contains("1\u{00A0}h\u{00A0}23\u{00A0}min.") && StatsFormat.subline(seconds: 5000, words: 12000, typingWPM: 40).hasPrefix("Said in 1"), "sub line: durations hold together")
+check(nb(StatsFormat.subline(seconds: 60, words: 80, typingWPM: 0)) == "Said in 1 min. Typing them would have taken about 2 min.", "typing-wpm 0 counts as 40")
 check(StatsFormat.subline(seconds: 60, words: 80, typingWPM: -3) == StatsFormat.subline(seconds: 60, words: 80, typingWPM: 40), "negative typing-wpm counts as 40")
 check(StatsFormat.subline(seconds: 0, words: 0, typingWPM: 40) == "Nothing pasted in this range.", "sub line with no words")
 check(StatsFormat.wordsPerMinute(words: 300, seconds: 120) == "150" && StatsFormat.wordsPerMinute(words: 10, seconds: 0) == "\u{2013}", "words a minute, no division by zero")
@@ -737,6 +766,24 @@ check(StatsFormat.bucketLabel(sat, calendar: paris) == "Sat 5 Dec" && StatsForma
 check(StatsFormat.tipDetail(sat) == "1,204 words, 14 dictations" && StatsFormat.tipDetail(fortnight) == "40 words, 1 dictation" && StatsFormat.tipDetail(week) == "nothing dictated", "tip")
 check(StatsFormat.axis([sat, sat], range: .week, calendar: paris) == ("Sat 5 Dec", "Today") && StatsFormat.axis([week], range: .all, calendar: paris) == ("December", "This week"), "axis")
 check(StatsFormat.axis([], range: .month, calendar: paris) == ("", "Today"), "axis with no bars")
+// The view's other words (G2): empty state, figures, the "did" block, shares.
+check(StatsFormat.emptyTitle(range: .all) == "No stats yet" && StatsFormat.emptyTitle(range: .week) == "Nothing in the last 7 days"
+      && StatsFormat.emptyTitle(range: .month) == "Nothing in the last 30 days", "empty title")
+check(StatsFormat.emptyBody(statsOn: true) == "Dictate something and the counts show up here. Counts only, never your text."
+      && StatsFormat.emptyBody(statsOn: false) == "Stats are off (stats : false in xhisperrc).", "empty body")
+check(StatsFormat.percent(58) == "58 %" && StatsFormat.percent(100) == "100 %" && StatsFormat.percent(0) == "<1 %", "percent: a share that rounds to 0 reads <1 %")
+check(StatsFormat.languageKey(StatsShare(key: "English", percent: 81)) == "English 81 %" && StatsFormat.languageKey(StatsShare(key: "", percent: 2)) == "Other 2 %", "language key")
+check(StatsFormat.appName(StatsShare(key: "", percent: 2), name: { _ in "x" }) == "Other"
+      && StatsFormat.appName(StatsShare(key: "com.apple.TextEdit", percent: 2), name: { _ in "TextEdit" }) == "TextEdit"
+      && StatsFormat.appName(StatsShare(key: "com.example.gone", percent: 2), name: { _ in nil }) == "gone", "app name: own name, else the id's last part, Other")
+func fg(_ f: [StatsFigure]) -> [String] { f.map { "\($0.value) \($0.label)" } }
+check(fg(StatsFormat.did(trimmed: 1234, learned: 1, silent: 0, failed: 2)) == ["1,234 words trimmed", "1 word learned", "0 silent takes dropped", "2 failed"], "did block")
+check(fg(StatsFormat.did(trimmed: 1, learned: 2, silent: 1, failed: 1)) == ["1 word trimmed", "2 words learned", "1 silent take dropped", "1 failed"], "did block: singulars")
+check(StatsFormat.did(trimmed: 0, learned: 0, silent: 0, failed: 0).isEmpty, "did block: all 0 is hidden")
+check(fg(StatsFormat.figures(mix)) == ["2 dictations", "\(Int((43.0 / (16.0 / 60)).rounded())) words a minute", "1.0 s from stop to paste"], "three figures")
+check(fg(StatsFormat.figures(sum([L("2026-12-11T09:00:00+0100", secs: 0, stp: nil)], .week, fri))) == ["1 dictation", "\u{2013} words a minute", "\u{2013} from stop to paste"], "figures: one, no time, no stop to paste")
+check(StatsFormat.chartLabel(wk) == "Words per day, the last 7 days: 42 in total, most 30."
+      && StatsFormat.chartLabel(old) == "Words per 3 weeks, 105 weeks: 10 in total, most 10.", "chart label (accessibility)")
 
 // --- StatsChart ---
 check(StatsChart.gap(count: 7) == 6 && StatsChart.gap(count: 26) == 6 && StatsChart.gap(count: 30) == 4, "gap")

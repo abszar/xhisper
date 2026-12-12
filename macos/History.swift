@@ -29,6 +29,14 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     let statsView = StatsView()
     /// The Stats range: 30 days on open.
     var statsRange: StatsRange = .month
+    let statsPath = StatsStore.defaultPath()
+    /// stats.jsonl as last loaded; nil until the Stats tab first shows.
+    var statsLines: [StatsLine]?
+    var statsStamp = ""
+    var statsLoading = false
+    var statsReloadPending = false
+    /// The day the Stats numbers were drawn for: a new day redraws them.
+    var statsDay: Date?
     /// Left pane, its 1 pt line, right pane; hidden together for the empty state.
     let list = HistoryListView()
     let divider = NSView()
@@ -130,7 +138,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.onKey = { [unowned self] in self.handleKey($0) }
 
         populate()
-        fileStamp = stamp()
+        fileStamp = stamp(path)
         // Opened while a dictation runs (History chip on its pill): its paste
         // must reach the user's app, so the panel waits for it to finish.
         pipeline = Pipeline.current()
@@ -138,16 +146,19 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let watch = Timer(timeInterval: 0.25, repeats: true) { [unowned self] _ in self.watchPipeline() }
         watch.tolerance = 0.05
         RunLoop.main.add(watch, forMode: .common)
-        // Live refresh when a new dictation lands while the window is open.
+        // Live refresh when a new dictation lands while the window is open;
+        // Stats reload too once they have been shown.
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [unowned self] _ in
-            let now = self.stamp()
+            let now = self.stamp(self.path)
             if now != self.fileStamp { self.fileStamp = now; self.refreshFromFile() }
+            if self.statsLines != nil, self.stamp(self.statsPath) != self.statsStamp { self.loadStats() }
         }
         // Relative times ("2 min ago") age while the window is open; a day change regroups the list.
         let times = Timer(timeInterval: 30, repeats: true) { [unowned self] _ in
             let now = self.clock()
             self.list.refreshTimes(now: now)
             self.detail.refreshTime(now: now)
+            if let day = self.statsDay, !Calendar.current.isDate(day, inSameDayAs: now) { self.renderStats() }
         }
         times.tolerance = 1
         RunLoop.main.add(times, forMode: .common)
@@ -335,12 +346,38 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         })
     }
 
-    /// The Stats tab for the chosen range. For now its empty state.
+    /// The Stats tab for the chosen range: loaded on its first show, then
+    /// redrawn from the loaded lines (a range change, a reload).
     func refreshStats() {
-        let on = Config.enabled("stats", in: Config.load())
-        statsView.showEmpty(title: "No stats yet",
-                            body: on ? "Dictate something and the counts show up here. Counts only, never your text."
-                                     : "Stats are off (stats : false in xhisperrc).")
+        if statsLines == nil { loadStats() } else { renderStats() }
+    }
+
+    /// Read stats.jsonl off the main thread, draw it on the main thread. One
+    /// load at a time; a change meanwhile loads again once it lands.
+    func loadStats() {
+        guard !statsLoading else { statsReloadPending = true; return }
+        statsLoading = true
+        statsStamp = stamp(statsPath)
+        let file = statsPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lines = StatsStore.load(file)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.statsLoading = false
+                self.statsLines = lines
+                self.renderStats()
+                if self.statsReloadPending { self.statsReloadPending = false; self.loadStats() }
+            }
+        }
+    }
+
+    /// The loaded lines for `statsRange`, `typing-wpm` and `stats` from xhisperrc.
+    func renderStats() {
+        guard let lines = statsLines else { return }
+        let rc = Config.load(), now = clock()
+        statsDay = now
+        statsView.show(StatsSummary.make(lines, range: statsRange, now: now),
+                       typingWPM: Config.typingWPM(in: rc), statsOn: Config.enabled("stats", in: rc))
     }
 
     // Not while pasting: hiding the panel before ⌘V counts as closing the
@@ -371,8 +408,9 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.mainMenu = main
     }
 
-    func stamp() -> String {
-        let a = try? FileManager.default.attributesOfItem(atPath: path)
+    /// A file's modification time and size, to notice a change (1 s check).
+    func stamp(_ file: String) -> String {
+        let a = try? FileManager.default.attributesOfItem(atPath: file)
         return "\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)-\((a?[.size] as? Int) ?? -1)"
     }
 
@@ -1097,10 +1135,10 @@ enum HistoryApp {
         // XHISPER_HISTORY_FILE, never the user's real dictations.
         switch HistoryLayout.snapshotRequest(args, env: ProcessInfo.processInfo.environment) {
         case .usage?:
-            FileHandle.standardError.write(Data("usage: XHISPER_HISTORY_FILE=FILE [XHISPER_STATS_FILE=FILE] Xhisper history --snapshot PNG [--now YYYY-MM-DDTHH:MM:SS+ZZZZ] [--stats]\n".utf8))
+            FileHandle.standardError.write(Data("usage: XHISPER_HISTORY_FILE=FILE [XHISPER_STATS_FILE=FILE] Xhisper history --snapshot PNG [--now YYYY-MM-DDTHH:MM:SS+ZZZZ] [--stats [--range 7|30|all]]\n".utf8))
             return 2
         case let .run(file, now)?:
-            return snapshot(to: file, now: now ?? Date(), tab: TabLogic.initial(args: args))
+            return snapshot(to: file, now: now ?? Date(), tab: TabLogic.initial(args: args), range: TabLogic.range(args: args))
         case nil:
             break
         }
@@ -1140,17 +1178,21 @@ enum HistoryApp {
         return 0
     }
 
-    /// `history --snapshot FILE [--now STAMP] [--stats]`: the card at the
-    /// default size, drawn once into a PNG at 2x, from `XHISPER_HISTORY_FILE`
-    /// (required; with `--stats`, `XHISPER_STATS_FILE` too), on `tab`.
+    /// `history --snapshot FILE [--now STAMP] [--stats [--range 7|30|all]]`:
+    /// the card at the default size, drawn once into a PNG at 2x, from
+    /// `XHISPER_HISTORY_FILE` (required; with `--stats`, `XHISPER_STATS_FILE`
+    /// too, read here on the spot), on `tab`, Stats on `range`.
     /// The window is never ordered in; no keys, no paste target (the
     /// primary is Copy), no pid file, no signal, no log line. 1 when the file
     /// cannot be written.
-    static func snapshot(to file: String, now: Date, tab: WindowTab) -> Int32 {
+    static func snapshot(to file: String, now: Date, tab: WindowTab, range: StatsRange) -> Int32 {
         _ = NSApplication.shared
         let controller = HistoryController()
         controller.clock = { now }
         controller.tab = tab
+        controller.statsRange = range
+        // Only on Stats, where XHISPER_STATS_FILE is set: never the real file.
+        if tab == .stats { controller.statsLines = StatsStore.load(controller.statsPath) }
         controller.makeWindow()
         controller.populate()
         guard let root = controller.window.contentView else { return 1 }

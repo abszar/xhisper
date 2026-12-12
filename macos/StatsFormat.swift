@@ -28,23 +28,88 @@ enum StatsFormat {
         return m < 60 ? "\(m) min" : "\(m / 60) h \(m % 60) min"
     }
 
-    /// "12,345 words in the last 30 days"; All: "500 words in 26 weeks".
-    static func headline(words: Int, range: StatsRange, weeks: Int) -> String {
-        let span: String
+    /// "the last 7 days", "the last 30 days"; All: "26 weeks", "1 week".
+    static func span(_ range: StatsRange, weeks: Int) -> String {
         switch range {
-        case .week: span = "the last 7 days"
-        case .month: span = "the last 30 days"
-        case .all: span = weeks == 1 ? "1 week" : "\(weeks) weeks"
+        case .week: return "the last 7 days"
+        case .month: return "the last 30 days"
+        case .all: return weeks == 1 ? "1 week" : "\(weeks) weeks"
         }
-        return "\(number(words)) \(words == 1 ? "word" : "words") in \(span)"
     }
 
-    /// Time said, and typing time at `typingWPM` (≤ 0 counts as 40).
+    /// "12,345 words in the last 30 days"; All: "500 words in 26 weeks".
+    static func headline(words: Int, range: StatsRange, weeks: Int) -> String {
+        "\(number(words)) \(words == 1 ? "word" : "words") in \(span(range, weeks: weeks))"
+    }
+
+    // MARK: Empty state
+
+    /// "No stats yet" for All, else "Nothing in the last 7 days".
+    static func emptyTitle(range: StatsRange) -> String {
+        range == .all ? "No stats yet" : "Nothing in \(span(range, weeks: 0))"
+    }
+
+    static func emptyBody(statsOn: Bool) -> String {
+        statsOn ? "Dictate something and the counts show up here. Counts only, never your text."
+                : "Stats are off (stats : false in xhisperrc)."
+    }
+
+    // MARK: Blocks
+
+    static let appsTitle = "Where you dictate"
+    static let didTitle = "What xhisper did"
+    static let languagesTitle = "Languages"
+    static let otherName = "Other"
+
+    /// "58 %"; a row shown always has some words, so 0 reads "<1 %".
+    static func percent(_ p: Int) -> String { p <= 0 ? "<1 %" : "\(p) %" }
+
+    /// An app row's name: the app's own (`name`), else the last part of its
+    /// id (no longer installed); "Other" for the Other row.
+    static func appName(_ share: StatsShare, name: (String) -> String?) -> String {
+        share.key.isEmpty ? otherName : name(share.key) ?? HistoryStore.fallbackAppName(share.key)
+    }
+
+    /// The language key under the bar: "English 81 %", "Other 2 %".
+    static func languageKey(_ share: StatsShare) -> String {
+        (share.key.isEmpty ? otherName : share.key) + " " + percent(share.percent)
+    }
+
+    /// The three figures under the chart: dictations, words a minute, the
+    /// median stop to paste.
+    static func figures(_ s: StatsSummary) -> [StatsFigure] {
+        [StatsFigure(value: number(s.dictations), label: s.dictations == 1 ? "dictation" : "dictations"),
+         StatsFigure(value: wordsPerMinute(words: s.words, seconds: s.seconds), label: "words a minute"),
+         StatsFigure(value: stopToPaste(s.stopToPaste), label: "from stop to paste")]
+    }
+
+    /// "What xhisper did", in reading order for its two columns; [] (the
+    /// block hidden) when all four are 0.
+    static func did(trimmed: Int, learned: Int, silent: Int, failed: Int) -> [StatsFigure] {
+        guard trimmed != 0 || learned != 0 || silent != 0 || failed != 0 else { return [] }
+        return [StatsFigure(value: number(trimmed), label: trimmed == 1 ? "word trimmed" : "words trimmed"),
+                StatsFigure(value: number(learned), label: learned == 1 ? "word learned" : "words learned"),
+                StatsFigure(value: number(silent), label: silent == 1 ? "silent take dropped" : "silent takes dropped"),
+                StatsFigure(value: number(failed), label: "failed")]
+    }
+
+    /// The chart for VoiceOver: "Words per day, the last 30 days: 1,234 in
+    /// total, most 120." (All: "per week", "per 2 weeks"…).
+    static func chartLabel(_ s: StatsSummary) -> String {
+        let days = s.buckets.first?.days ?? 1
+        let per = days <= 1 ? "day" : days == 7 ? "week" : "\(days / 7) weeks"
+        let most = s.buckets.map { $0.words }.max() ?? 0
+        return "Words per \(per), \(span(s.range, weeks: s.weeks)): \(number(s.words)) in total, most \(number(most))."
+    }
+
+    /// Time said, and typing time at `typingWPM` (≤ 0 counts as 40). The
+    /// durations hold together on a wrap ("2 h 50 min", no-break spaces).
     static func subline(seconds: Double, words: Int, typingWPM: Int) -> String {
         guard words > 0 else { return "Nothing pasted in this range." }
         let wpm = typingWPM > 0 ? typingWPM : 40
         let typing = Double(words) / Double(wpm) * 60
-        return "Said in \(duration(seconds: seconds)). Typing them would have taken about \(duration(seconds: typing))."
+        func held(_ s: Double) -> String { duration(seconds: s).replacingOccurrences(of: " ", with: "\u{00A0}") }
+        return "Said in \(held(seconds)). Typing them would have taken about \(held(typing))."
     }
 
     /// Words ÷ minutes said; "–" with no time.
@@ -103,6 +168,12 @@ enum StatsFormat {
         f.dateFormat = pattern
         return f.string(from: date)
     }
+}
+
+/// A number and what it counts: "1,234" "words trimmed".
+struct StatsFigure: Equatable {
+    let value: String
+    let label: String
 }
 
 /// The day waveform: centre-aligned bars, `height` tall.

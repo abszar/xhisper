@@ -73,6 +73,13 @@ enum Config {
         return v.isEmpty || v == "true"
     }
 
+    /// typing-wpm (the Stats sub line's typing speed): a positive whole
+    /// number, else 40.
+    static func typingWPM(in text: String) -> Int {
+        guard let n = value("typing-wpm", in: text).flatMap({ Int($0) }), n > 0 else { return 40 }
+        return n
+    }
+
     /// history-size as xhisper.sh uses it: 20 when the key is absent, else its
     /// number; anything that is not a number counts as 0, which turns history
     /// off (`[ "$history_size" -gt 0 ]` fails there too).

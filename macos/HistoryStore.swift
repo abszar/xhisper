@@ -36,12 +36,16 @@ enum HistoryStore {
     // MARK: Times (spec "History tab"). Clocks are 24 h HH:mm, English names,
     // not locale-templated. A stamp in the future (clock skew) is "now".
 
-    private static let parser: DateFormatter = {
+    /// A parser for those stamps. The shared one below is for the main
+    /// thread; a load on another thread makes its own.
+    static func makeParser() -> DateFormatter {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
         return f
-    }()
+    }
+
+    private static let parser = makeParser()
 
     /// A history stamp (`%Y-%m-%dT%H:%M:%S%z`), nil when unreadable.
     static func date(_ stamp: String) -> Date? { parser.date(from: stamp) }

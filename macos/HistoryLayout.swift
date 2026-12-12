@@ -302,6 +302,7 @@ enum HistoryLayout {
         func set(_ key: String) -> Bool { !(env[key] ?? "").isEmpty }
         guard let file = value(after: at), set("XHISPER_HISTORY_FILE") else { return .usage }
         if TabLogic.initial(args: args) == .stats && !set("XHISPER_STATS_FILE") { return .usage }
+        if let r = args.firstIndex(of: "--range"), value(after: r).flatMap(StatsRange.init(rawValue:)) == nil { return .usage }
         guard let n = args.firstIndex(of: "--now") else { return .run(file: file, now: nil) }
         guard let stamp = value(after: n), let date = HistoryStore.date(stamp) else { return .usage }
         return .run(file: file, now: date)
@@ -372,6 +373,13 @@ enum TabLogic {
     /// `Xhisper history --stats` (and its snapshot) open on Stats; anything else on History.
     static func initial(args: [String]) -> WindowTab {
         args.contains("--stats") ? .stats : .history
+    }
+
+    /// A snapshot's Stats range: `--range 7|30|all`, else 30 days (the range on open).
+    static func range(args: [String]) -> StatsRange {
+        guard let i = args.firstIndex(of: "--range"), i + 1 < args.count,
+              let r = StatsRange(rawValue: args[i + 1]) else { return .month }
+        return r
     }
 
     /// Tab and ⇧Tab flip between the two, not while editing.
