@@ -600,6 +600,88 @@ check(TraySettings.setSendAlways(true, traySettings) && TraySettings.sendAlways(
       && (TraySettings.load(traySettings)["other"] as? Int) == 1, "tray settings: saved, other keys kept")
 check(TraySettings.setSendAlways(false, traySettings) && !TraySettings.sendAlways(traySettings), "tray settings: unticked")
 
+// --- StatsStore --- (spec "Data": stats.jsonl, counts only)
+var paris = Calendar(identifier: .gregorian); paris.timeZone = TimeZone(identifier: "Europe/Paris")!
+let fri = HistoryStore.date("2026-12-11T10:00:00+0100")!
+/// A dictation line as xhisper.sh writes it.
+func L(_ time: String, _ outcome: String = "pasted", words: Int = 10, raw: Int = 12, secs: Double = 5.0,
+       app: String = "", lang: String = "", stp: Double? = 1.0) -> String {
+    "{\"time\":\"\(time)\",\"event\":\"dictation\",\"outcome\":\"\(outcome)\",\"seconds\":\(secs),\"words\":\(words),\"raw_words\":\(raw),"
+        + "\"app\":\"\(app)\",\"language\":\"\(lang)\",\"stop_to_paste\":\(stp.map { "\($0)" } ?? "null")}"
+}
+/// A learned / unlearned line as xhisper-learn writes it.
+func E(_ time: String, _ event: String, _ count: Int) -> String {
+    "{\"time\":\"\(time)\",\"event\":\"\(event)\",\"count\":\(count)}"
+}
+func sum(_ lines: [String], _ range: StatsRange, _ now: Date) -> StatsSummary {
+    StatsSummary.make(lines.compactMap { StatsStore.parse(Substring($0)) }, range: range, now: now, calendar: paris)
+}
+let good = StatsStore.parse(Substring(L("2026-12-11T09:14:05+0100", words: 31, raw: 34, secs: 12.4, app: "com.google.Chrome", lang: "en", stp: 1.42)))
+check(good?.outcome == .pasted && good?.words == 31 && good?.rawWords == 34 && good?.seconds == 12.4 && good?.app == "com.google.Chrome" && good?.stopToPaste == 1.42, "stats line read")
+check(good?.event == "dictation" && good?.language == "en" && good?.date == HistoryStore.date("2026-12-11T09:14:05+0100"), "stats line: event, language, time")
+check(StatsStore.parse(Substring(E("2026-12-11T09:15:40+0100", "learned", 2)))?.count == 2, "learn line read")
+check(StatsStore.parse(Substring(E("2026-12-11T09:15:40+0100", "unlearned", 1)))?.event == "unlearned", "unlearn line read")
+for bad in ["not json", "{}", "{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dicta", "{\"time\":\"garbage\",\"event\":\"dictation\",\"outcome\":\"pasted\"}",
+            "{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"party\"}", "{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dictation\",\"outcome\":\"lost\"}",
+            "{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dictation\"}", "{\"time\":12,\"event\":\"learned\",\"count\":1}", "[1,2]", ""] {
+    check(StatsStore.parse(Substring(bad)) == nil, "bad stats line skipped: \(bad.prefix(24))")
+}
+let odd = StatsStore.parse("{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dictation\",\"outcome\":\"pasted\",\"words\":-5,\"raw_words\":\"12\",\"stop_to_paste\":null,\"text\":\"secret\"}")
+check(odd?.words == 0 && odd?.rawWords == 0 && odd?.seconds == 0 && odd?.stopToPaste == nil, "wrong types and negatives read as 0")
+let odd2 = StatsStore.parse("{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dictation\",\"outcome\":\"silent\",\"seconds\":true,\"words\":2.5,\"raw_words\":1e300,\"app\":7,\"language\":null}")
+check(odd2?.seconds == 0 && odd2?.words == 0 && odd2?.rawWords == 0 && odd2?.app == "" && odd2?.language == "" && odd2?.stopToPaste == nil, "booleans, fractions, huge numbers, wrong strings: 0 or empty")
+check(StatsStore.parse("{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"learned\",\"count\":-3}")?.count == 0, "negative count reads as 0")
+check(StatsStore.parse("{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dictation\",\"outcome\":\"pasted\",\"stop_to_paste\":-1}")?.stopToPaste == nil, "negative stop to paste is no value")
+check(StatsStore.parse("{\"time\":\"2026-12-11T09:14:05+0100\",\"event\":\"dictation\",\"outcome\":\"pasted\",\"language\":\"English\"}")?.language == "english", "language lowercased")
+check(StatsStore.load("/nonexistent/stats.jsonl").isEmpty, "missing stats file")
+let statsFile = tmpRoot + "/stats.jsonl"
+try? ([L("2026-12-11T09:00:00+0100", words: 1), "{\"time\":\"2026-12-11T09:0", "", E("2026-12-11T09:01:00+0100", "learned", 1), L("2026-12-10T09:00:00+0100", words: 3)]
+      .joined(separator: "\n") + "\n").write(toFile: statsFile, atomically: true, encoding: .utf8)
+let statsLoaded = StatsStore.load(statsFile)
+check(statsLoaded.map { $0.event } == ["dictation", "learned", "dictation"] && statsLoaded.first?.words == 1 && statsLoaded.last?.words == 3, "load: file order, bad lines skipped")
+// M16: the selftest is built without -O, so the bound is generous; correctness is the point.
+let bigFile = tmpRoot + "/big-stats.jsonl"
+try? (0..<20_000).map { L(String(format: "2026-12-%02dT09:%02d:%02d+0100", $0 % 11 + 1, $0 / 60 % 60, $0 % 60), words: $0 % 50) }
+    .joined(separator: "\n").write(toFile: bigFile, atomically: true, encoding: .utf8)
+let bigStart = Date()
+let big = StatsStore.load(bigFile)
+check(big.count == 20_000 && big[19_999].words == 19_999 % 50 && Date().timeIntervalSince(bigStart) < 20, "20 000 lines load")
+check(StatsStore.defaultPath(env: ["XHISPER_STATS_FILE": "/x/s.jsonl"]) == "/x/s.jsonl" && StatsStore.defaultPath(env: ["XDG_STATE_HOME": "/s"]) == "/s/xhisper/stats.jsonl", "stats path")
+check(StatsStore.defaultPath(env: ["XHISPER_STATS_FILE": "", "XDG_STATE_HOME": ""]).hasSuffix("/.local/state/xhisper/stats.jsonl"), "stats path: empty variables count as unset")
+
+// --- StatsSummary ---
+check(StatsRange.allCases.map { $0.title } == ["7 days", "30 days", "All"] && StatsRange.week.rawValue == "7", "range titles")
+let wk = sum([L("2026-12-11T09:00:00+0100", words: 10), L("2026-12-11T09:30:00+0100", words: 20), L("2026-12-10T12:00:00+0100", words: 5),
+              L("2026-12-05T12:00:00+0100", words: 7), L("2026-12-04T12:00:00+0100", words: 100)], .week, fri)
+check(wk.buckets.count == 7 && wk.buckets.last?.words == 30 && wk.buckets.last?.dictations == 2 && wk.buckets[0].words == 7, "week: 7 day bars, today last")
+check(wk.words == 42 && wk.dictations == 4, "week: the 8th day back is out")
+check(wk.buckets.first?.start == HistoryStore.date("2026-12-05T00:00:00+0100") && wk.buckets.allSatisfy { $0.days == 1 } && wk.weeks == 0, "week: bars start at local midnight, weeks only for All")
+check(sum([L("2026-12-04T12:00:00+0100", words: 100)], .month, fri).buckets.count == 30, "month: 30 bars")
+let dstNow = ISO8601DateFormatter().date(from: "2026-10-30T11:00:00Z")!
+let dst = sum([L("2026-10-25T23:30:00+0100", words: 3), L("2026-10-26T00:10:00+0100", words: 4)], .month, dstNow)
+check(Set(dst.buckets.map { $0.start }).count == 30 && dst.buckets[24].words == 3 && dst.buckets[25].words == 4, "25 hour day is one bar")
+let spring = sum([L("2026-03-29T00:30:00+0100", words: 2), L("2026-03-29T23:30:00+0200", words: 6)], .week, ISO8601DateFormatter().date(from: "2026-03-31T10:00:00Z")!)
+check(spring.buckets[4].words == 8 && spring.buckets[4].start == HistoryStore.date("2026-03-29T00:00:00+0100"), "23 hour day is one bar")
+check(sum([L("2026-12-12T09:00:00+0100", words: 9)], .week, fri).buckets.last?.words == 9, "a line dated tomorrow counts today")
+check(sum([L("2031-01-01T09:00:00+0100", words: 9)], .all, fri).buckets.count == 1 && sum([L("2031-01-01T09:00:00+0100", words: 9)], .all, fri).words == 9, "far future: one bar, today")
+check(sum([L("2026-12-11T09:00:00+0100")], .all, fri).buckets.count == 1 && sum([L("2026-12-11T09:00:00+0100")], .all, fri).weeks == 1, "all: one day of data is one week")
+check(sum([L("2026-06-13T12:00:00+0200")], .all, fri).buckets.count == 26, "all: 26 weeks")
+let old = sum([L("2024-12-11T12:00:00+0100")], .all, fri)
+check(old.buckets.count == 35 && old.buckets[0].days == 21 && old.weeks == 105, "all: past 52 weeks a bar covers more weeks")
+check(old.buckets[0].words == 10 && old.buckets.last?.start == HistoryStore.date("2026-11-21T00:00:00+0100"), "all: oldest line in the first bar, the last bar ends today")
+check(sum([L("2026-12-11T09:00:00+0100", words: 1), L("2024-12-11T12:00:00+0100", words: 2)], .all, fri).weeks == 105, "all: the earliest line counts, not the first in the file")
+let mix = sum([L("2026-12-11T09:00:00+0100", words: 31, raw: 34, secs: 12), L("2026-12-11T09:01:00+0100", words: 12, raw: 10, secs: 4),
+               L("2026-12-11T09:02:00+0100", "silent", words: 0, raw: 0, secs: 3, stp: nil), L("2026-12-11T09:03:00+0100", "silent", words: 0, raw: 0, secs: 3, stp: nil),
+               L("2026-12-11T09:04:00+0100", "failed", words: 0, raw: 0, secs: 2, stp: nil), L("2026-12-11T09:05:00+0100", "cancelled", words: 0, raw: 0, secs: 1, stp: nil),
+               E("2026-12-11T09:06:00+0100", "learned", 3), E("2026-12-11T09:07:00+0100", "unlearned", 1)], .week, fri)
+check(mix.dictations == 2 && mix.silent == 2 && mix.failed == 1 && mix.seconds == 16, "only pasted lines count as dictations and time")
+check(mix.trimmed == 3 && mix.learned == 2, "trimmed never negative; learned minus unlearned")
+check(sum([E("2026-12-11T09:07:00+0100", "unlearned", 5)], .week, fri).learned == 0, "learned never negative")
+func median(_ v: [Double]) -> Double? { sum(v.enumerated().map { L("2026-12-11T09:0\($0.offset):00+0100", stp: $0.element) }, .week, fri).stopToPaste }
+check(median([0.8, 9.0, 1.4]) == 1.4 && median([1.0, 2.0]) == 1.5 && sum([], .week, fri).stopToPaste == nil, "stop to paste: median")
+check(sum([L("2026-11-01T09:00:00+0100")], .week, fri).isEmpty && !sum([L("2026-11-01T09:00:00+0100")], .all, fri).isEmpty && sum([], .all, fri).isEmpty, "empty ranges")
+check(!sum([E("2026-12-11T09:07:00+0100", "learned", 1)], .week, fri).isEmpty && !sum([L("2026-12-11T09:00:00+0100", "cancelled")], .week, fri).isEmpty, "any line in the range makes it non-empty")
+
 try? FileManager.default.removeItem(atPath: tmpRoot)
 print(failures == 0 ? "selftest: all passed" : "selftest: \(failures) failed")
 exit(failures == 0 ? 0 : 1)
