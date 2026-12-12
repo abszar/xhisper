@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -101,6 +102,51 @@ class Config(unittest.TestCase):
     def test_comment_stripped(self):
         self.write("learned-sound : /y.aiff # why\n")
         self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/y.aiff")
+
+    def test_last_line_wins(self):
+        self.write("stats : true\nstats : false\n")
+        self.assertFalse(learn.stats_enabled())
+        self.write("stats : false\nstats : true\n")
+        self.assertTrue(learn.stats_enabled())
+
+    def test_tab_before_comment(self):
+        self.write("learned-sound : /y.aiff\t# why\n")
+        self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/y.aiff")
+
+    def test_quoted_value_keeps_hash(self):
+        self.write('learned-sound : "/a b#c.aiff" # why\n')
+        self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/a b#c.aiff")
+
+    def test_hash_inside_word_kept(self):
+        self.write("learned-sound : /a#b.aiff\n")
+        self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/a#b.aiff")
+
+    def test_commented_line_ignored(self):
+        self.write("  # learned-sound : /z.aiff\n")
+        self.assertEqual(learn.config_value("learned-sound", "/x.aiff"), "/x.aiff")
+
+    def test_single_quotes_are_literal(self):
+        self.write("stats : 'true'\n")
+        self.assertFalse(learn.stats_enabled())  # xhisper.sh: "'true'" != "true"
+
+    def test_line_without_colon_is_empty(self):
+        self.write("stats\n")  # xhisper.sh: key "stats", value "" -> on
+        self.assertEqual(learn.config_value("stats", "x"), "")
+        self.assertTrue(learn.stats_enabled())
+        self.write("stats : false\nstats\n")
+        self.assertTrue(learn.stats_enabled())
+
+    def test_same_cleaning_as_xhisper_sh(self):
+        with open(os.path.join(HERE, "..", "xhisper.sh"), encoding="utf-8") as f:
+            m = re.search(r"^clean_config_value\(\) \{\n.*?^\}\n", f.read(), re.S | re.M)
+        self.assertTrue(m)
+        bash = "/bin/bash" if os.path.exists("/bin/bash") else "bash"
+        raws = ["", " ", " true", " true ", " /y.aiff\t# why", " /y.aiff # why", ' "/a b#c.aiff" # why',
+                " /a#b.aiff", " 'true'", ' "open', ' ""', " a b  ", "\t\tx\t", " # only", " x#y #z"]
+        for raw in raws:
+            out = subprocess.run([bash, "-c", m.group(0) + 'clean_config_value "$RAW"'],
+                                 capture_output=True, text=True, env=dict(os.environ, RAW=raw)).stdout
+            self.assertEqual(learn.clean_config_value(raw), out, repr(raw))
 
 
 FAKE_AX = r'''#!/usr/bin/python3

@@ -261,22 +261,42 @@ def dictation_running():
         return False
 
 
+CONFIG_SPACE = " \t\n\r\f\v"  # POSIX [[:space:]]
+
+
+def clean_config_value(raw):
+    """xhisper.sh's clean_config_value (and macos/Config.swift's clean): a
+    value starting with a double quote is the text up to the next double
+    quote (single quotes stay literal); otherwise it is cut at the first
+    whitespace followed by '#', then trimmed."""
+    v = raw.lstrip(CONFIG_SPACE)
+    if v.startswith('"'):
+        return v[1:].split('"', 1)[0]
+    m = re.search("[%s]#" % CONFIG_SPACE, v)
+    if m:
+        v = v[:m.start()]
+    return v.rstrip(CONFIG_SPACE)
+
+
 def config_value(key, default=""):
-    """One `key : value` from xhisperrc, parsed like xhisper.sh does (trims
-    whitespace and surrounding quotes, drops a trailing ' # comment')."""
+    """One `key : value` from xhisperrc, same rule as xhisper.sh's
+    clean_config_value; the last line for the key wins. A line starting with
+    '#' is skipped, a key line without a colon has an empty value; `default`
+    only when the key never appears."""
+    found = None
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             for line in f:
-                name, sep, value = line.partition(":")
-                if not sep or name.strip() != key:
+                line = line.rstrip("\n")
+                if line.lstrip(CONFIG_SPACE).startswith("#"):
                     continue
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                    return value[1:-1]
-                return value.split(" #", 1)[0].strip()
+                name, _, value = line.partition(":")
+                if name.strip(CONFIG_SPACE) != key:
+                    continue
+                found = clean_config_value(value)
     except OSError:
         pass
-    return default
+    return default if found is None else found
 
 
 def stats_enabled():
