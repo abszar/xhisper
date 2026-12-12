@@ -548,9 +548,11 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Tab and ⇧Tab flip the tab (not under an edit, and the editor never
     /// gets a tab character). On History ↩ acts on the selected entry and
     /// ↑/↓ move it; on Stats they do nothing. esc closes. While an entry is
-    /// edited every other key belongs to the editor (esc cancels it there).
+    /// edited every other key belongs to the editor (esc cancels it there),
+    /// Tab too while an input method is composing in it (its candidates).
     func handleKey(_ event: NSEvent) -> Bool {
-        if event.keyCode == 48, event.modifierFlags.intersection([.command, .control]).isEmpty {  // Tab (positional)
+        if event.keyCode == 48, event.modifierFlags.intersection([.command, .control]).isEmpty,  // Tab (positional)
+           editing?.field.textView.hasMarkedText() != true {
             if !event.isARepeat { setTab(TabLogic.afterTabKey(tab, editing: editing != nil)) }
             return true
         }

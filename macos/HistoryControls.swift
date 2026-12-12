@@ -239,6 +239,11 @@ final class SegmentedControl: NSView {
             }
         }
 
+        // An edit opening or closing under the pointer: the hover ink follows.
+        override var inert: Bool {
+            didSet { if inert != oldValue { stateChanged(animated: true) } }
+        }
+
         init(title: String) {
             label = HistoryStyle.label(title, HistoryStyle.font(12, .medium), HistoryStyle.inkSecondary)
             super.init(frame: NSRect(x: 0, y: 0, width: 40, height: 20))
