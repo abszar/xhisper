@@ -103,7 +103,7 @@ Options:
   --toggle    Press-once mode: record until the next --toggle (no holding).
               Needs a trigger that fires once per press, like xhisper-hotkey
   --history   Show the last dictations, with a copy button for each
-  --stats     Open the History window on its Stats tab (macOS)
+  --stats     Open the History window on its Stats tab
 
 While recording, press Escape to cancel.
   --help      Show this help and exit
@@ -209,8 +209,7 @@ if [ "$OS" = "Darwin" ]; then
 fi
 
 if [ "$STATS_MODE" -eq 1 ]; then
-  echo "xhisper: the Stats window is macOS only for now" >&2
-  exit 1
+  exec "$XHISPER_HISTORY" --stats
 fi
 
 if [ "$HISTORY_MODE" -eq 1 ]; then

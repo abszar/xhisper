@@ -4,7 +4,7 @@
 Click it to start dictating, click it again to stop: each click runs
 `xhisper --toggle`, like the Alt then Ctrl hotkey. Middle-click to stop and
 send: `xhisper --send` presses Enter after the paste (a chat message, a Claude
-Code prompt). Right click for a menu (Stop and send, History, Quit) and the
+Code prompt). Right click for a menu (Stop and send, History, Stats, Quit) and the
 "Send with Enter every time" checkbox: then a plain click that stops a
 recording sends it as well (kept in $XDG_STATE_HOME/xhisper/tray.json).
 
@@ -267,9 +267,12 @@ class Tray:
         always.connect("toggled", lambda item: self.set_send_always(item.get_active()))
         history = Gtk.MenuItem(label="History")
         history.connect("activate", lambda *_: self.run([sibling("xhisper-history")]))
+        stats = Gtk.MenuItem(label="Stats")
+        stats.connect("activate", lambda *_: self.run([sibling("xhisper-history"), "--stats"]))
         quit_item = Gtk.MenuItem(label="Quit tray button")
         quit_item.connect("activate", lambda *_: Gtk.main_quit())
-        for item in (toggle, send, always, Gtk.SeparatorMenuItem(), history, Gtk.SeparatorMenuItem(), quit_item):
+        for item in (toggle, send, always, Gtk.SeparatorMenuItem(), history, stats,
+                     Gtk.SeparatorMenuItem(), quit_item):
             menu.append(item)
         menu.show_all()
         self.menu = menu  # keep it alive while it is shown
