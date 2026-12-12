@@ -120,6 +120,7 @@ class ProbeFocus(Dir):
                                     pre="FOCUS=nofield FOCUS_ROLE=AXList FOCUS_APP=x IS_TERMINAL=1"), "||")
 
 
+@unittest.skipUnless(shutil.which("timeout"), "needs coreutils timeout (Linux branch)")
 class ProbeFocusLinux(Dir):
     """Linux: xhisper-learn focus, capped at 0.5 s by the shell."""
 
