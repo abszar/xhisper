@@ -1,9 +1,9 @@
 import Foundation
 
 // The Stats tab's numbers for one range (spec "Stats tab"): day bars (week
-// bars for All), totals over pasted lines, and what xhisper did. Days are
-// local calendar days (`startOfDay`, day components), never 86400 s steps,
-// so a 23 or 25 hour day is still one bar.
+// bars for All), totals over delivered (pasted or copied) lines, and what
+// xhisper did. Days are local calendar days (`startOfDay`, day components),
+// never 86400 s steps, so a 23 or 25 hour day is still one bar.
 
 enum StatsRange: String, CaseIterable {
     case week = "7", month = "30", all
@@ -34,7 +34,7 @@ struct StatsShare: Equatable {
 struct StatsSummary: Equatable {
     let range: StatsRange
     let buckets: [StatsBucket]                 // oldest first; the last one holds today
-    let words: Int, dictations: Int, seconds: Double      // pasted lines only
+    let words: Int, dictations: Int, seconds: Double      // delivered (pasted or copied) lines only
     let stopToPaste: Double?                   // median
     let trimmed: Int, learned: Int, silent: Int, failed: Int
     let isEmpty: Bool                          // no line at all in the range
@@ -77,7 +77,7 @@ struct StatsSummary: Equatable {
             guard index >= 0 else { continue }
             any = true
             switch (line.event, line.outcome) {
-            case ("dictation", .pasted?):
+            case ("dictation", let o?) where o.delivered:
                 words += line.words; dictations += 1; seconds += line.seconds
                 trimmed += max(0, line.rawWords - line.words)
                 if let s = line.stopToPaste { stops.append(s) }

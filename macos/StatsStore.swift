@@ -6,7 +6,13 @@ import Foundation
 // A half-written or foreign line is skipped; a field of the wrong type reads
 // as 0 or "", never a crash.
 
-enum StatsOutcome: String { case pasted, silent, cancelled, failed }
+enum StatsOutcome: String {
+    case pasted, copied, silent, cancelled, failed
+
+    /// The dictation reached the user: pasted, or left in the clipboard
+    /// (`copied`, no text field focused). Counts in words, time and shares.
+    var delivered: Bool { self == .pasted || self == .copied }
+}
 
 struct StatsLine: Equatable {
     let date: Date

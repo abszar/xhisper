@@ -145,6 +145,13 @@ class WriteStats(StateDir):
                                 "raw_words": 34, "app": "com.google.Chrome", "language": "en",
                                 "stop_to_paste": 1.42})
 
+    def test_copied_line(self):
+        self.sh(["write_stats"], 'write_stats copied 4.2 7 9 com.apple.finder en 0.93')
+        line = last(self.stats)
+        line.pop("time")
+        self.assertEqual(line, {"event": "dictation", "outcome": "copied", "seconds": 4.2, "words": 7,
+                                "raw_words": 9, "app": "com.apple.finder", "language": "en", "stop_to_paste": 0.93})
+
     def test_silent_line(self):
         self.sh(["write_stats"], 'write_stats silent 3.071234 0 0 "" "" ""')
         line = last(self.stats)

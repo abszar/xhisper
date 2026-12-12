@@ -802,6 +802,18 @@ check(sh(unknownLang.languages) == ["English:100"], "an unknown language is left
 let notPasted = sum([L("2026-12-11T09:00:00+0100", "silent", words: 30, app: "com.apple.TextEdit", lang: "en"), L("2026-12-01T09:00:00+0100", words: 30, app: "com.apple.Notes", lang: "fr")], .week, fri)
 check(notPasted.apps.isEmpty && notPasted.languages.isEmpty, "shares: pasted lines in the range only")
 
+// --- Outcome copied (clipboard fallback): counts like pasted ---
+let copiedLine = StatsStore.parse(Substring(L("2026-12-11T09:20:00+0100", "copied", words: 7, raw: 9, secs: 3, app: "c.d", lang: "fr", stp: 3.0)))
+check(copiedLine?.outcome == .copied && copiedLine?.words == 7 && copiedLine?.stopToPaste == 3.0, "copied line read")
+check(StatsOutcome.pasted.delivered && StatsOutcome.copied.delivered && !StatsOutcome.silent.delivered && !StatsOutcome.failed.delivered && !StatsOutcome.cancelled.delivered,
+      "pasted and copied are delivered dictations")
+let both = sum([L("2026-12-11T09:00:00+0100", words: 10, raw: 12, secs: 5, app: "a.b", lang: "en", stp: 1.0),
+                L("2026-12-11T09:20:00+0100", "copied", words: 7, raw: 9, secs: 3, app: "c.d", lang: "fr", stp: 3.0)], .week, fri)
+check(both.words == 17 && both.dictations == 2 && both.seconds == 8 && both.trimmed == 4 && both.stopToPaste == 2.0, "copied counts in words, dictations, time, trimmed and the median")
+check(both.buckets.last?.words == 17 && both.buckets.last?.dictations == 2, "copied is in the day's bar")
+check(sh(both.apps) == ["a.b:59", "c.d:41"] && sh(both.languages) == ["English:59", "French:41"], "copied is in the app and language shares")
+check(both.silent == 0 && both.failed == 0, "copied is neither silent nor failed")
+
 // --- StatsFormat ---
 check(StatsFormat.number(12345) == "12,345" && StatsFormat.number(999) == "999" && StatsFormat.number(0) == "0" && StatsFormat.number(1234567) == "1,234,567", "grouped numbers")
 check(StatsFormat.duration(seconds: 42) == "42 s" && StatsFormat.duration(seconds: 0) == "0 s" && StatsFormat.duration(seconds: 59.6) == "1 min", "seconds under a minute")
