@@ -633,6 +633,12 @@ check(FocusLogic.line(.nofield, role: "AXList", bundleID: "com.apple.finder") ==
       && FocusLogic.line(.unknown, role: "", bundleID: "") == "unknown - -" && FocusLogic.line(.field, role: "AX Text", bundleID: "a b") == "field AX_Text a_b",
       "probe output: three words, - for none")
 check(FocusLogic.capSeconds == 0.3 && FocusLogic.axTimeout == 0.25, "probe capped at 0.3 s")
+// Raw AXError values (ApplicationServices): success 0, attributeUnsupported -25205, noValue -25212 answer;
+// failure -25200, illegalArgument -25201, invalidUIElement -25202, cannotComplete -25204 (timeout),
+// notImplemented -25208, apiDisabled -25211 are doubt.
+check([0, -25205, -25212].allSatisfy { FocusLogic.answered($0) }, "an AX read that answered: success, attribute unsupported, no value")
+check(![-25200, -25201, -25202, -25204, -25208, -25211, -25214, 1].contains { FocusLogic.answered($0) },
+      "a failed or timed-out AX read is doubt, never a no")
 
 // --- MenuBarLogic ---
 check(menuBarState(pipelineLive: false, wavAge: 0.1) == .idle, "menu bar: no live run is idle")

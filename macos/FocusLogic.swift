@@ -18,9 +18,9 @@ struct FocusFacts: Equatable {
     var hasWindow = true          // only read when read == .none: the app has a focused or main window
     var bundleID = ""             // the element's app, else the frontmost app
     var role = ""
-    var editableAncestor = false  // AXEditableAncestor present
-    var stringValue = false       // AXValue is a String
-    var settable = false          // AXValue is settable
+    var editableAncestor = false  // AXEditableAncestor present (not read when an earlier fact decides)
+    var stringValue = false       // AXValue is a String (not read when an earlier fact decides)
+    var settable = false          // AXValue is settable (not read when an earlier fact decides)
     var childCount = 0            // only read for AXWebArea
 }
 
@@ -39,6 +39,13 @@ enum FocusLogic {
     ])
     /// Fully native apps: whatever has the focus there, accessibility sees it.
     static let nativeApps: Set<String> = ["com.apple.finder"]
+
+    /// Raw AXError values that are an answer: success, attributeUnsupported,
+    /// noValue ("there is none"). Anything else (cannotComplete = timeout,
+    /// failure, apiDisabled, ...) is doubt: the probe's read failed, never a no.
+    static let answeredAXErrors: Set<Int32> = [0, -25205, -25212]
+
+    static func answered(_ rawAXError: Int32) -> Bool { answeredAXErrors.contains(rawAXError) }
 
     /// A text role, an editable ancestor (web contenteditable), or a settable
     /// text value outside slider-like roles (custom editors).

@@ -50,20 +50,28 @@ enum AXCommand {
         AXUIElementSetMessagingTimeout(app, 0.5)
         guard let el = element(copy(app, kAXFocusedUIElementAttribute)) else { return false }
         let role = (copy(el, kAXRoleAttribute) as? String) ?? ""
-        let t = textFacts(el, role: role)
+        let t = textFacts(el, role: role)  // t.doubt ignored: History keeps today's rule
         return FocusLogic.takesText(role: role, editableAncestor: t.editable, stringValue: t.string, settable: t.settable)
     }
 
     /// takesText's three element facts, read lazily: a text role needs none,
     /// an editable ancestor ends it, the value (possibly a long text) is read
     /// only when it can still decide. What is skipped cannot change the answer.
-    static func textFacts(_ el: AXUIElement, role: String) -> (editable: Bool, string: Bool, settable: Bool) {
-        if FocusLogic.textRoles.contains(role) { return (false, false, false) }
-        if copy(el, "AXEditableAncestor") != nil { return (true, false, false) }  // web contenteditable
-        if FocusLogic.nonTextRoles.contains(role) || !(copy(el, kAXValueAttribute) is String) { return (false, false, false) }
+    /// `doubt`: a read that failed or timed out (FocusLogic.answered); the
+    /// probe turns it into unknown, History's Paste ignores it as before.
+    static func textFacts(_ el: AXUIElement, role: String) -> (editable: Bool, string: Bool, settable: Bool, doubt: Bool) {
+        if FocusLogic.textRoles.contains(role) { return (false, false, false, false) }
+        let (ancestorErr, ancestor) = read(el, "AXEditableAncestor")
+        if ancestor != nil { return (true, false, false, false) }  // web contenteditable
+        var doubt = !FocusLogic.answered(ancestorErr.rawValue)
+        if FocusLogic.nonTextRoles.contains(role) { return (false, false, false, doubt) }
+        let (valueErr, value) = read(el, kAXValueAttribute)
+        doubt = doubt || !FocusLogic.answered(valueErr.rawValue)
+        guard value is String else { return (false, false, false, doubt) }
         var settable: DarwinBoolean = false
-        let ok = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success
-        return (false, true, ok && settable.boolValue)
+        let settableErr = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+        doubt = doubt || !FocusLogic.answered(settableErr.rawValue)
+        return (false, true, settableErr == .success && settable.boolValue, doubt)
     }
 
     /// Give the keys back to `pid`'s window. A non-activating panel takes the
@@ -152,9 +160,14 @@ extension AXCommand {
             let appElement = capped(AXUIElementCreateApplication(app.processIdentifier))
             (err, value) = read(appElement, kAXFocusedUIElementAttribute)
             if err == .noValue {
-                let hasWindow = element(copy(appElement, kAXFocusedWindowAttribute)) != nil
-                    || element(copy(appElement, kAXMainWindowAttribute)) != nil
-                return FocusFacts(read: .none, hasWindow: hasWindow, bundleID: bundleID)
+                // A window read that failed is doubt: unknown, never "no window".
+                let (focusedErr, focused) = read(appElement, kAXFocusedWindowAttribute)
+                if element(focused) != nil { return FocusFacts(read: .none, hasWindow: true, bundleID: bundleID) }
+                let (mainErr, main) = read(appElement, kAXMainWindowAttribute)
+                if element(main) != nil { return FocusFacts(read: .none, hasWindow: true, bundleID: bundleID) }
+                guard FocusLogic.answered(focusedErr.rawValue), FocusLogic.answered(mainErr.rawValue)
+                else { return FocusFacts(read: .failed, bundleID: bundleID) }
+                return FocusFacts(read: .none, hasWindow: false, bundleID: bundleID)
             }
             guard err == .success, element(value) != nil else { return FocusFacts(read: .failed, bundleID: bundleID) }
         }
@@ -168,17 +181,23 @@ extension AXCommand {
         let (roleErr, role) = read(el, kAXRoleAttribute)
         // A role that times out or an element already gone is a failed read;
         // an element with no role is merely odd (unknown by the rules).
-        if roleErr != .success && roleErr != .noValue && roleErr != .attributeUnsupported {
+        if !FocusLogic.answered(roleErr.rawValue) {
             facts.read = .failed
             return facts
         }
         facts.role = (role as? String) ?? ""
-        (facts.editableAncestor, facts.stringValue, facts.settable) = textFacts(el, role: facts.role)
+        let t = textFacts(el, role: facts.role)
+        (facts.editableAncestor, facts.stringValue, facts.settable) = (t.editable, t.string, t.settable)
+        // A fact that failed to read could have said "field": every doubt is unknown.
+        if t.doubt {
+            facts.read = .failed
+            return facts
+        }
         if facts.role == "AXWebArea" {
             var count: CFIndex = 0
-            if AXUIElementGetAttributeValueCount(el, kAXChildrenAttribute as CFString, &count) == .success {
-                facts.childCount = count
-            }
+            let countErr = AXUIElementGetAttributeValueCount(el, kAXChildrenAttribute as CFString, &count)
+            if countErr == .success { facts.childCount = count }
+            else if !FocusLogic.answered(countErr.rawValue) { facts.read = .failed }
         }
         return facts
     }
