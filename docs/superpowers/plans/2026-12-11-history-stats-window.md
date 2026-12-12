@@ -915,7 +915,10 @@ xhisper-tray: a "Stats" menu item under History. Saved size in history-window.js
 
 First fix, before the UI: update_history() in xhisper-history rebuilds the edited line from time and
 text only, so an edit drops `app`. Keep every key of the parsed line and only replace `text`; add a
-test.
+test. Also give xhisper-history's config_value the shared rule (last line wins, double quotes only,
+cut at whitespace+#, a line without a colon is an empty value), and read history-size like
+xhisper.sh (empty or non-integer = 0 = history off); see xhisper-learn's config_value and
+macos/Config.swift.
 
 Rules to keep: stats never contain text (a learned word is text); no dictated text in argv or logs;
 files 0600; the window never holds the keys while a dictation runs (a live xhisper.pid closes it
