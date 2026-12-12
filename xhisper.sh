@@ -241,6 +241,7 @@ learn_words="false"
 screen_context="false"
 smart_spacing="true"
 pause_media="true"
+clipboard_when_no_field="true"
 pill_app_icon="true"
 pill_app_colors="true"
 stt_url="https://api.groq.com/openai/v1"
@@ -304,6 +305,7 @@ if [ -f "$CONFIG_FILE" ]; then
       screen-context) screen_context="$value" ;;
       smart-spacing) smart_spacing="$value" ;;
       pause-media) pause_media="$value" ;;
+      clipboard-when-no-field) clipboard_when_no_field="$value" ;;
       pill-app-icon) pill_app_icon="$value" ;;
       pill-app-colors) pill_app_colors="$value" ;;
       stt-url) stt_url="$value" ;;
@@ -537,6 +539,48 @@ paste() {
   press_wrap_key
 }
 
+# Where a finished dictation goes: "clipboard" only when the focus probe says
+# no text field has the focus (macOS for now, clipboard-when-no-field on, not
+# a terminal). Any other answer, or none, pastes as before.
+paste_destination() {
+  if [ "$1" = "Darwin" ] && [ "$2" = "true" ] && [ "$3" != "1" ] && [ "$4" = "nofield" ]; then
+    printf 'clipboard'
+  else
+    printf 'paste'
+  fi
+}
+
+# Ask Xhisper what has the focus, only when the answer can change something.
+# It caps itself at 0.3 s (no `timeout` on macOS). Never the field's text.
+probe_focus() {
+  FOCUS="" FOCUS_ROLE="" FOCUS_APP=""
+  [ "$(paste_destination "$OS" "$clipboard_when_no_field" "$IS_TERMINAL" nofield)" = "clipboard" ] || return 0
+  [ -x "$XHISPER_APP" ] || return 0
+  local started
+  started=$(now_seconds)
+  read -r FOCUS FOCUS_ROLE FOCUS_APP <<< "$("$XHISPER_APP" focus 2>/dev/null)"
+  log_line "Focus: ${FOCUS:-unknown} (${FOCUS_ROLE:--}, ${FOCUS_APP:--}), $(elapsed_since "$started")s"
+}
+
+# No text field to paste into: the dictation stays in the clipboard, as it is
+# (no smart space), and the pill says so. No keystroke, no Return, no watcher.
+leave_in_clipboard() {
+  printf '%s' "$TRANSCRIPTION" | $CLIP_COPY
+  # cleanup() puts a saved clipboard back on exit: not over the dictation.
+  SAVED_CLIPBOARD=""
+  STOP_TO_PASTE=$(elapsed_since "$STOP_TIME")
+  if [ -f "$SUBMITFILE" ]; then
+    rm -f "$SUBMITFILE"
+    log_line "Send: skipped, nothing was pasted"
+  fi
+  log_line "Paste: no text field focused, left in the clipboard"
+  log_line "=== Total ==="
+  log_line "Stop to clipboard: ${STOP_TO_PASTE}s"
+  write_stats copied "$RECORDING_DURATION" "$(count_words "$TRANSCRIPTION")" "$RAW_WORDS" "$ACTIVE_CLASS" "$(cat "$LANGUAGE_FILE" 2>/dev/null)" "$STOP_TO_PASTE"
+  show_status copied --timeout 3320
+  FINAL_OVERLAY=1
+}
+
 # Play a cue sound, if configured. Detached and fully redirected so it never
 # delays capture or holds this script's stdout open.
 play_sound() {
@@ -653,6 +697,7 @@ show_status() {
         silent)       osascript -e 'display notification "No sound detected" with title "xhisper"' ;;
         cancelled)    osascript -e 'display notification "Cancelled" with title "xhisper"' ;;
         error)        osascript -e 'display notification "Something went wrong" with title "xhisper"' ;;
+        copied)       osascript -e 'display notification "Copied. Paste it anywhere" with title "xhisper"' ;;
       esac
     fi
   elif command -v "$XHISPER_NOTIFY" &> /dev/null; then
@@ -1709,6 +1754,12 @@ if [ "$OS" != "Darwin" ]; then
 fi
 
 save_history "$TRANSCRIPTION" "$ACTIVE_CLASS"
+probe_focus
+if [ "$(paste_destination "$OS" "$clipboard_when_no_field" "$IS_TERMINAL" "$FOCUS")" = "clipboard" ]; then
+  leave_in_clipboard
+  rm -f "$RECORDING"
+  exit 0
+fi
 PASTE_TEXT="$TRANSCRIPTION"
 if [ -n "$BEFORE_PID" ]; then
   wait "$BEFORE_PID" 2>/dev/null

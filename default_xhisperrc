@@ -86,6 +86,14 @@ screen-context           : false
 # Reads only the one character before the cursor (AT-SPI / Accessibility API).
 smart-spacing            : true
 
+# Clipboard fallback (macOS for now): when the dictation is ready and no text
+# field has the focus (the desktop, a Finder window, a web page with no field
+# clicked), nothing is pasted: the text stays in the clipboard and the pill
+# says so, ready for Cmd+V wherever you want it. What the clipboard held before
+# is replaced. Where xhisper cannot tell (apps that hide their fields) and in
+# terminals it pastes as before. false = always paste.
+clipboard-when-no-field  : true
+
 # Silence Detection:
 # Recordings whose peak volume stays under this many dB are discarded.
 silence-threshold        : -50
