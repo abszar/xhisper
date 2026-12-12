@@ -47,6 +47,8 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     var historySize = 20
     /// The clock: `Date()`, fixed by `--snapshot --now`.
     var clock: () -> Date = Date.init
+    /// xhisperrc's text: the user's file, empty for `--snapshot` (reproducible PNGs).
+    var config: () -> String = { Config.load() }
     /// The entry being edited, its field and its position.
     var editing: (entry: HistoryEntry, field: EditField, index: Int)?
     /// The file changed while an editor was open (or an arrival was still
@@ -349,7 +351,8 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The Stats tab for the chosen range: loaded on its first show, then
     /// redrawn from the loaded lines (a range change, a reload).
     func refreshStats() {
-        if statsLines == nil { loadStats() } else { renderStats() }
+        // A range click before the first load lands draws with it, no second load.
+        if statsLines == nil { if !statsLoading { loadStats() } } else { renderStats() }
     }
 
     /// Read stats.jsonl off the main thread, draw it on the main thread. One
@@ -374,7 +377,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The loaded lines for `statsRange`, `typing-wpm` and `stats` from xhisperrc.
     func renderStats() {
         guard let lines = statsLines else { return }
-        let rc = Config.load(), now = clock()
+        let rc = config(), now = clock()
         statsDay = now
         statsView.show(StatsSummary.make(lines, range: statsRange, now: now),
                        typingWPM: Config.typingWPM(in: rc), statsOn: Config.enabled("stats", in: rc))
@@ -451,7 +454,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// history-size from xhisperrc (footer, empty state): re-read on every
     /// change, so an edited config shows without reopening.
     func readHistorySize() {
-        historySize = Config.historySize(in: Config.load())
+        historySize = Config.historySize(in: config())
         emptyView.set(title: "No dictations yet", body: HistoryLayout.emptyBody(size: historySize))
     }
 
@@ -1191,6 +1194,7 @@ enum HistoryApp {
         _ = NSApplication.shared
         let controller = HistoryController()
         controller.clock = { now }
+        controller.config = { "" }  // defaults, never the user's xhisperrc
         controller.tab = tab
         controller.statsRange = range
         // Only on Stats, where XHISPER_STATS_FILE is set: never the real file.

@@ -59,6 +59,12 @@ final class StatsView: NSView {
         scroll.isHidden = false
         content.show(summary, typingWPM: typingWPM)
         needsLayout = true
+        // A live reload under a resting pointer: the tip comes back on the bar
+        // under it. Only on screen (never in a --snapshot PNG).
+        if window?.isVisible == true, !isHiddenOrHasHiddenAncestor {
+            layoutSubtreeIfNeeded()
+            content.rehover()
+        }
     }
 
     override func layout() {
@@ -206,6 +212,8 @@ private final class StatsContentView: NSView {
         tip.fade(in: false, animated: animated)
         if !animated { chart.clearHover() }
     }
+
+    func rehover() { chart.rehover() }
 }
 
 /// The size `field` takes at `width` (wrapping fields wrap there).
@@ -251,6 +259,14 @@ private final class StatsChartView: NSView {
         }
         CATransaction.commit()
         needsLayout = true
+    }
+
+    /// Hover what the pointer rests on now: `set` forgets the hover, and a
+    /// live reload must not take the tip away under a still pointer.
+    func rehover() {
+        guard let window = window else { return }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        setHover(visibleRect.contains(p) ? StatsChart.column(at: p.x, count: buckets.count, width: bounds.width) : nil)
     }
 
     func clearHover() {
