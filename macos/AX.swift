@@ -153,11 +153,10 @@ extension AXCommand {
     static func focusFacts() -> FocusFacts {
         guard AXIsProcessTrusted() else { return FocusFacts(trusted: false) }
         var (err, value) = read(capped(AXUIElementCreateSystemWide()), kAXFocusedUIElementAttribute)
-        // A system-wide read that errors (a timeout) is doubt: never fall back
-        // on the frontmost app, whose answer could be a no.
-        guard FocusLogic.answered(err.rawValue) else { return FocusFacts(read: .failed) }
         if element(value) == nil {
-            // Nothing system-wide (no Spotlight-like panel): ask the frontmost app.
+            // No element or an error system-wide (Electron apps routinely error
+            // there): ask the frontmost app; every read from here on is
+            // answered-or-doubt.
             guard let app = NSWorkspace.shared.frontmostApplication else { return FocusFacts(read: .failed) }
             let bundleID = app.bundleIdentifier ?? ""
             let appElement = capped(AXUIElementCreateApplication(app.processIdentifier))
