@@ -682,6 +682,53 @@ check(median([0.8, 9.0, 1.4]) == 1.4 && median([1.0, 2.0]) == 1.5 && sum([], .we
 check(sum([L("2026-11-01T09:00:00+0100")], .week, fri).isEmpty && !sum([L("2026-11-01T09:00:00+0100")], .all, fri).isEmpty && sum([], .all, fri).isEmpty, "empty ranges")
 check(!sum([E("2026-12-11T09:07:00+0100", "learned", 1)], .week, fri).isEmpty && !sum([L("2026-12-11T09:00:00+0100", "cancelled")], .week, fri).isEmpty, "any line in the range makes it non-empty")
 
+// --- Shares (spec "Where you dictate", "Languages") ---
+func sh(_ s: [StatsShare]) -> [String] { s.map { "\($0.key):\($0.percent)" } }
+check(sh(StatsSummary.shares(["a": 584, "b": 233, "c": 119, "d": 46, "e": 10, "": 8], top: 4)) == ["a:58", "b:23", "c:12", "d:5", ":2"], "top 4 + Other, sums to 100")
+check(sh(StatsSummary.shares(["a": 1, "b": 1, "c": 1], top: 4)) == ["a:34", "b:33", "c:33"], "ties: first in order gets the remainder, no Other row")
+check(StatsSummary.shares(["": 10], top: 4).isEmpty && StatsSummary.shares([:], top: 4).isEmpty, "no named key: no block")
+check(StatsSummary.shares(["a": 0, "": 0], top: 4).isEmpty && sh(StatsSummary.shares(["a": 5, "b": 0], top: 4)) == ["a:100"], "a key at 0 words is no row; total 0: no block")
+let byApp = sum([L("2026-12-11T09:00:00+0100", words: 30, app: "com.apple.TextEdit", lang: "en"), L("2026-12-11T09:01:00+0100", words: 10, app: "", lang: "english"),
+                 L("2026-12-11T09:02:00+0100", words: 10, app: "com.apple.Safari", lang: "fr")], .week, fri)
+check(sh(byApp.apps) == ["com.apple.TextEdit:60", "com.apple.Safari:20", ":20"], "apps by words, unknown app in Other")
+check(sh(byApp.languages) == ["English:80", "French:20"], "en and english are one language")
+check(sum([L("2026-12-11T09:00:00+0100")], .week, fri).apps.isEmpty && sum([L("2026-12-11T09:00:00+0100")], .week, fri).languages.isEmpty, "no app, no language: blocks hidden")
+let unknownLang = sum([L("2026-12-11T09:00:00+0100", words: 30, lang: "en"), L("2026-12-11T09:01:00+0100", words: 70, lang: "")], .week, fri)
+check(sh(unknownLang.languages) == ["English:100"], "an unknown language is left out, not Other (M17)")
+let notPasted = sum([L("2026-12-11T09:00:00+0100", "silent", words: 30, app: "com.apple.TextEdit", lang: "en"), L("2026-12-01T09:00:00+0100", words: 30, app: "com.apple.Notes", lang: "fr")], .week, fri)
+check(notPasted.apps.isEmpty && notPasted.languages.isEmpty, "shares: pasted lines in the range only")
+
+// --- StatsFormat ---
+check(StatsFormat.number(12345) == "12,345" && StatsFormat.number(999) == "999" && StatsFormat.number(0) == "0" && StatsFormat.number(1234567) == "1,234,567", "grouped numbers")
+check(StatsFormat.duration(seconds: 42) == "42 s" && StatsFormat.duration(seconds: 0) == "0 s" && StatsFormat.duration(seconds: 59.6) == "1 min", "seconds under a minute")
+check(StatsFormat.duration(seconds: 3540) == "59 min" && StatsFormat.duration(seconds: 3570) == "1 h 0 min" && StatsFormat.duration(seconds: 5000) == "1 h 23 min", "minutes and hours")
+check(StatsFormat.headline(words: 12345, range: .month, weeks: 0) == "12,345 words in the last 30 days" && StatsFormat.headline(words: 1, range: .week, weeks: 0) == "1 word in the last 7 days", "headline")
+check(StatsFormat.headline(words: 500, range: .all, weeks: 26) == "500 words in 26 weeks" && StatsFormat.headline(words: 500, range: .all, weeks: 1) == "500 words in 1 week", "headline: all")
+check(StatsFormat.subline(seconds: 5000, words: 12000, typingWPM: 40) == "Said in 1 h 23 min. Typing them would have taken about 5 h 0 min.", "sub line")
+check(StatsFormat.subline(seconds: 60, words: 80, typingWPM: 0) == "Said in 1 min. Typing them would have taken about 2 min.", "typing-wpm 0 counts as 40")
+check(StatsFormat.subline(seconds: 60, words: 80, typingWPM: -3) == StatsFormat.subline(seconds: 60, words: 80, typingWPM: 40), "negative typing-wpm counts as 40")
+check(StatsFormat.subline(seconds: 0, words: 0, typingWPM: 40) == "Nothing pasted in this range.", "sub line with no words")
+check(StatsFormat.wordsPerMinute(words: 300, seconds: 120) == "150" && StatsFormat.wordsPerMinute(words: 10, seconds: 0) == "\u{2013}", "words a minute, no division by zero")
+check(StatsFormat.stopToPaste(1.42) == "1.4 s" && StatsFormat.stopToPaste(nil) == "\u{2013}", "stop to paste")
+check(StatsFormat.languageName("en") == "English" && StatsFormat.languageName("english") == "English" && StatsFormat.languageName("ar") == "Arabic" && StatsFormat.languageName("") == "", "language names")
+check(StatsFormat.languageName("fr") == "French" && StatsFormat.languageName("french") == "French" && StatsFormat.languageName("haitian creole") == "Haitian Creole", "language names: codes and Whisper's full names")
+check(HistoryStore.fallbackAppName("com.google.Chrome") == "Chrome" && HistoryStore.fallbackAppName("google-chrome,Google-chrome") == "Google-chrome" && HistoryStore.fallbackAppName("") == "", "app name from its id (one rule, M7)")
+let sat = StatsBucket(start: paris.date(from: DateComponents(year: 2026, month: 12, day: 5))!, days: 1, words: 1204, dictations: 14, seconds: 0)
+let week = StatsBucket(start: sat.start, days: 7), fortnight = StatsBucket(start: paris.date(from: DateComponents(year: 2026, month: 11, day: 28))!, days: 14, words: 40, dictations: 1, seconds: 0)
+check(StatsFormat.bucketLabel(sat, calendar: paris) == "Sat 5 Dec" && StatsFormat.bucketLabel(week, calendar: paris) == "Week to 11 Dec" && StatsFormat.bucketLabel(fortnight, calendar: paris) == "2 weeks to 11 Dec", "bar labels")
+check(StatsFormat.tipDetail(sat) == "1,204 words, 14 dictations" && StatsFormat.tipDetail(fortnight) == "40 words, 1 dictation" && StatsFormat.tipDetail(week) == "nothing dictated", "tip")
+check(StatsFormat.axis([sat, sat], range: .week, calendar: paris) == ("Sat 5 Dec", "Today") && StatsFormat.axis([week], range: .all, calendar: paris) == ("December", "This week"), "axis")
+check(StatsFormat.axis([], range: .month, calendar: paris) == ("", "Today"), "axis with no bars")
+
+// --- StatsChart ---
+check(StatsChart.gap(count: 7) == 6 && StatsChart.gap(count: 26) == 6 && StatsChart.gap(count: 30) == 4, "gap")
+check(StatsChart.barWidth(count: 7, width: 344) == 26 && abs(StatsChart.barWidth(count: 30, width: 344) - 7.6) < 0.001 && StatsChart.barWidth(count: 52, width: 100) == 2, "bar width: 26 at most, 2 at least")
+check(StatsChart.barHeight(words: 0, max: 100) == 4 && StatsChart.barHeight(words: 50, max: 100) == 90 && StatsChart.barHeight(words: 1, max: 1000) == 4 && StatsChart.barHeight(words: 5, max: 0) == 4, "bar height")
+check(StatsChart.barHeight(words: 100, max: 100) == StatsChart.height, "the busiest day fills the chart")
+check(StatsChart.opacity(isLast: true, zero: false, hovered: false) == 1 && StatsChart.opacity(isLast: false, zero: false, hovered: false) == 0.46 && StatsChart.opacity(isLast: false, zero: false, hovered: true) == 1 && StatsChart.opacity(isLast: false, zero: true, hovered: false) == 0.3 && StatsChart.opacity(isLast: true, zero: true, hovered: false) == 1, "bar opacity: today and hover are full ink, an empty day 0.3")
+check(StatsChart.column(at: 172, count: 7, width: 344) == 3 && StatsChart.column(at: 2, count: 7, width: 344) == nil, "hover: bars are centred in the width")
+check(StatsChart.column(at: 63, count: 7, width: 344) == 0 && StatsChart.column(at: 280.9, count: 7, width: 344) == 6 && StatsChart.column(at: 281, count: 7, width: 344) == nil && StatsChart.column(at: 100, count: 0, width: 344) == nil, "hover: edges of the bars, no bars")
+
 try? FileManager.default.removeItem(atPath: tmpRoot)
 print(failures == 0 ? "selftest: all passed" : "selftest: \(failures) failed")
 exit(failures == 0 ? 0 : 1)

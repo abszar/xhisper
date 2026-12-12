@@ -121,9 +121,11 @@ enum HistoryStore {
     }
 
     /// The name shown for an app that gives none (no longer installed): the
-    /// last non-empty part of its bundle id ("com.example.gone" -> "gone").
+    /// last non-empty part of its id, split at dots and commas
+    /// ("com.example.gone" -> "gone", Linux's "google-chrome,Google-chrome" ->
+    /// "Google-chrome"). The one rule, for History and Stats alike.
     static func fallbackAppName(_ bundleID: String) -> String {
-        bundleID.split(separator: ".").last.map(String.init) ?? bundleID
+        bundleID.split(whereSeparator: { $0 == "." || $0 == "," }).last.map(String.init) ?? bundleID
     }
 
     /// "1 word", "N words".

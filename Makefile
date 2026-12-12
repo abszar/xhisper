@@ -15,7 +15,7 @@ APP_SOURCES = $(wildcard macos/*.swift)
 # separate library the app hands to /usr/bin/perl. See macos/media/.
 MEDIA_SOURCES = macos/media/XhisperMedia.swift
 MEDIA_LIB = $(APP)/Contents/Frameworks/libXhisperMedia.dylib
-LOGIC_SOURCES = macos/Runtime.swift macos/Config.swift macos/LevelMeter.swift macos/HistoryStore.swift macos/HistoryLayout.swift macos/StatsStore.swift macos/StatsSummary.swift macos/PillLayout.swift macos/PillPocket.swift macos/IconPalette.swift macos/HotkeyLogic.swift macos/MenuBarLogic.swift
+LOGIC_SOURCES = macos/Runtime.swift macos/Config.swift macos/LevelMeter.swift macos/HistoryStore.swift macos/HistoryLayout.swift macos/StatsStore.swift macos/StatsSummary.swift macos/StatsFormat.swift macos/PillLayout.swift macos/PillPocket.swift macos/IconPalette.swift macos/HotkeyLogic.swift macos/MenuBarLogic.swift
 SWIFTFLAGS = -O -swift-version 5 -target $(shell uname -m)-apple-macos13.0
 # A stable signature keeps the Accessibility / Input Monitoring grants across
 # rebuilds; ad-hoc (-) changes identity each time. See macos/make-cert.sh.

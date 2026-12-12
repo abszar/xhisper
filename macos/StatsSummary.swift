@@ -25,6 +25,12 @@ struct StatsBucket: Equatable {
     var seconds = 0.0
 }
 
+/// One row of "Where you dictate" or "Languages"; key "" is Other.
+struct StatsShare: Equatable {
+    let key: String
+    let percent: Int
+}
+
 struct StatsSummary: Equatable {
     let range: StatsRange
     let buckets: [StatsBucket]                 // oldest first; the last one holds today
@@ -32,6 +38,8 @@ struct StatsSummary: Equatable {
     let stopToPaste: Double?                   // median
     let trimmed: Int, learned: Int, silent: Int, failed: Int
     let isEmpty: Bool                          // no line at all in the range
+    let apps: [StatsShare]                     // by words, bundle ids, top 4 + Other
+    let languages: [StatsShare]                // by words, StatsFormat.languageName, top 3 + Other
     private let coveredWeeks: Int
 
     /// All: the weeks covered from the first line's day to today; else 0.
@@ -62,6 +70,7 @@ struct StatsSummary: Equatable {
 
         var words = 0, dictations = 0, seconds = 0.0, trimmed = 0, learned = 0, silent = 0, failed = 0
         var stops: [Double] = []
+        var appWords: [String: Int] = [:], languageWords: [String: Int] = [:]
         var any = false
         for line in lines {
             let index = count - 1 - daysBack(line.date) / days
@@ -75,6 +84,10 @@ struct StatsSummary: Equatable {
                 buckets[index].words += line.words
                 buckets[index].dictations += 1
                 buckets[index].seconds += line.seconds
+                appWords[line.app, default: 0] += line.words
+                // An unknown language is not another language: left out (M17).
+                let language = StatsFormat.languageName(line.language)
+                if !language.isEmpty { languageWords[language, default: 0] += line.words }
             case ("dictation", .silent?): silent += 1
             case ("dictation", .failed?): failed += 1
             case ("learned", _): learned += line.count
@@ -84,7 +97,30 @@ struct StatsSummary: Equatable {
         }
         return StatsSummary(range: range, buckets: buckets, words: words, dictations: dictations, seconds: seconds,
                             stopToPaste: median(stops), trimmed: trimmed, learned: max(0, learned),
-                            silent: silent, failed: failed, isEmpty: !any, coveredWeeks: weeks)
+                            silent: silent, failed: failed, isEmpty: !any,
+                            apps: shares(appWords, top: 4), languages: shares(languageWords, top: 3),
+                            coveredWeeks: weeks)
+    }
+
+    /// The `top` heaviest named keys (ties by key), then one Other row ("")
+    /// for the rest plus the "" weight, left out at 0. Percentages by largest
+    /// remainder, so they sum to 100 (a tie goes to the row listed first).
+    /// [] when the total is 0 or no named key has weight.
+    static func shares(_ weights: [String: Int], top: Int) -> [StatsShare] {
+        let named = weights.filter { !$0.key.isEmpty && $0.value > 0 }
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+        guard !named.isEmpty else { return [] }
+        var rows = named.prefix(max(0, top)).map { (key: $0.key, weight: $0.value) }
+        let other = named.dropFirst(max(0, top)).reduce(0) { $0 + $1.value } + max(0, weights[""] ?? 0)
+        if other > 0 { rows.append((key: "", weight: other)) }
+        let total = rows.reduce(0) { $0 + $1.weight }
+        var percents = rows.map { $0.weight * 100 / total }
+        let byRemainder = rows.indices.sorted {
+            let a = rows[$0].weight * 100 % total, b = rows[$1].weight * 100 % total
+            return a != b ? a > b : $0 < $1
+        }
+        for i in byRemainder.prefix(100 - percents.reduce(0, +)) { percents[i] += 1 }
+        return rows.indices.map { StatsShare(key: rows[$0].key, percent: percents[$0]) }
     }
 
     static func median(_ values: [Double]) -> Double? {
