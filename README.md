@@ -64,7 +64,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 | Background video / music paused while recording, resumed after (`pause-media`) | ⏳ `playerctl` (MPRIS) branch written, untested | ✅ Now Playing through MediaRemote inside Apple-signed perl (`Xhisper media`); a YouTube tab in Chrome paused and resumed around a toggle recording, 2026-10-19 |
 | Paste keyboard repaired after a suspend left it detached | ✅ X11 (device floated with `xinput disable`: caught and daemon restarted, 2026-10-16) | — not needed (Cmd+V goes through Xhisper.app, no uinput device) |
 | Pill shows the app you dictate into: its icon in a pocket over the bars, the bars in the icon's colours (`pill-app-icon`, `pill-app-colors`) | ⏳ needs porting (prompt in docs/superpowers/plans/2026-12-11-pill-app-icon.md, Task 7) | ✅ verified 2026-12-11 (Claude, Chrome, iTerm, TextEdit; app switch, Cancelled, No sound, Failed, config keys, click-through) |
-| No text field focused: the dictation stays in the clipboard, pill says "Copied. Paste it anywhere" (`clipboard-when-no-field`) | ⏳ needs porting (prompt in docs/superpowers/plans/2026-12-11-clipboard-fallback.md, Task 6) | ⏳ built, selftested; not checked on screen yet |
+| No text field focused: the dictation stays in the clipboard, pill says "Copied. Paste it anywhere" (`clipboard-when-no-field`) | ⏳ needs porting (prompt in docs/superpowers/plans/2026-12-11-clipboard-fallback.md, Task 6) | ✅ checked on screen 2026-12-12 (Claude, Chrome, T3 Code, cmux, Finder, desktop) |
 
 Developers and agents: after any change, say whether the other platform needs work (see CLAUDE.md, "Cross-platform parity") and keep this table current.
 
