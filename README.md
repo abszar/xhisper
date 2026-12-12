@@ -16,7 +16,8 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 - **Escape to cancel** — Press Escape while recording to throw the recording away (the key is swallowed, so it does not also reach the focused app: grabbed on X11, eaten by the hotkey agent on macOS)
 - **Live waveform** — While recording, the pill's bars follow your voice (they read the level of the audio being recorded), and drop to dots when you pause
 - **Learns your words** — Fix a misheard name once ("to Ziam" → "TOSIAM") right where it was pasted, or in the History window, and xhisper adds it to your dictionary. Learned words are sent to Whisper as spelling hints and to the auto-edit model as vocabulary
-- **Dictation history** — The last 20 dictations (`history-size`) are kept in a private file. Open them with `xhisper --history`, or with the **History** chip on the Recording / No sound pill (also Failed / Cancelled on macOS); each one has **Copy** and **Edit** icon buttons, plus **Paste** when a text field had the focus (macOS for now)
+- **Dictation history** — The last 20 dictations (`history-size`) are kept in a private file, each with the app it went to. Open them with `xhisper --history`, a double tap of the hotkey, or the **History** chip on the Recording / No sound pill (also Failed / Cancelled on macOS). On macOS the window has two panes: a list of your dictations by day on the left, the selected one in full on the right with **Paste**, **Copy** and **Edit**. On Linux it is still one list with **Copy**, **Edit** and **Paste** on each entry
+- **Stats (macOS)** — The same window's **Stats** tab (`xhisper --stats`, the menu bar's **Stats** item, or Tab) shows how much you dictate over 7 days, 30 days or all time: words, time spoken and the typing it saved (`typing-wpm`), a bar per day, the apps you dictate into, the words auto-edit trimmed and xhisper learned, your languages. Only counts are recorded, never your text (`stats : false` turns it off)
 - **AI auto-editing** — Removes filler words and stutters, applies spoken self-corrections ("Tuesday, no wait, Wednesday"), turns "new line" into a real line break, and fixes punctuation — without ever rewriting your wording. If the model errors out, times out, or returns something suspicious, the raw transcription is pasted instead, so a bad API response never costs you a dictation
 - **Tone adaptation** — Detects the active window (Slack, Gmail, VS Code, etc.) and lets it influence punctuation and formatting — light for chat, full sentences for email, no Markdown in a terminal. It never changes your words or the length
 - **Personal dictionary** — Add custom words, names, and technical terms to `~/.config/xhisper/dictionary.txt` (or `xhisper-learn add WORD`) to improve Whisper's recognition accuracy; the auto-edit model gets them too, so near-misses are respelled
@@ -48,8 +49,10 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 | Upload starts beside the silence check and window lookup; duration read from the WAV header | ✅ (pw-record writes a plain 44-byte header: same duration as ffprobe, after SIGTERM or SIGKILL) | ✅ |
 | No pause after the recorder stops or around the paste keystroke; stop-to-paste time logged | ✅ (0.79–0.84 s in a terminal) | ✅ (rec/sox WAV complete right after `wait`: same size and header 0.3 s later; 0.90 s TextEdit, 1.10 s Chrome with a 18 s dictation) |
 | History window (Copy, Edit) | ✅ | ✅ native window |
-| History: icon buttons, Paste into the field focused before opening | ✅ (2026-10-18: ↩ into GNOME Text Editor, ↩ into Tilix with Ctrl+Shift+V, a click on an older row's Paste in Chrome; never types when the target is no longer the active window) | ✅ TextEdit (2026-10-19: ↩ pastes the newest, Paste on an older row lands with ⌘V, actions stay while the pointer is on the button); iTerm2 / Chrome ⏳ not tried. History Paste adds no smart space (plain ⌘V) |
-| History window redesign (panel, hover actions, edit mode, toasts, live arrival) | ✅ (2026-10-18: hover actions, edit + save learned a word, Learned toast, Unlearn; closes on a click elsewhere and when a dictation starts) | ✅ (2026-10-19 in TextEdit: hover actions, Edit + ↩ learned a made-up word with its highlight and the Learned toast, Unlearn removed it from dictionary.txt with an Unlearned toast; closes on a click elsewhere and when a dictation starts, keys handed back to TextEdit) |
+| History: icon buttons, Paste into the field focused before opening | ✅ (2026-10-18: ↩ into GNOME Text Editor, ↩ into Tilix with Ctrl+Shift+V, a click on an older row's Paste in Chrome; never types when the target is no longer the active window) | ✅ TextEdit (2026-10-19: ↩ pastes the newest with ⌘V); since the two-pane window (2026-12-12) Paste sits under the selected dictation: ↑/↓ then ↩ pasted it, opened from the desktop it offers Copy instead; iTerm2 / Chrome ⏳ not tried. History Paste adds no smart space (plain ⌘V) |
+| History window redesign (panel, hover actions, edit mode, toasts, live arrival) | ✅ (2026-10-18: hover actions, edit + save learned a word, Learned toast, Unlearn; closes on a click elsewhere and when a dictation starts) | ✅ (2026-10-19 in TextEdit: Edit + ↩ learned a made-up word with its highlight and the Learned toast, Unlearn removed it from dictionary.txt with an Unlearned toast; closes on a click elsewhere and when a dictation starts, keys handed back to TextEdit). Hover actions replaced on 2026-12-12 by the two-pane window (row below): buttons fixed under the selected dictation, Edit + Save checked again there |
+| History lines carry the app; `stats.jsonl`, counts only (`stats`) | ⏳ shared code, tests pass, untested on a real dictation there | ✅ 2026-12-11: a pasted, a No sound and a Cancelled dictation each wrote one counts-only stats line (0600, no text), and the history line carries the app |
+| History \| Stats window: two-pane History, Stats tab, `xhisper --stats` | ⏳ needs porting (xhisper-history, xhisper-tray; `xhisper --stats` says macOS only for now) | ✅ 2026-12-12: two-pane History (opened by double tap, ↑/↓, ↩ paste, Edit + Save, Copy, a dictation while it is open lands in the app and not the window, min width 600, opened from the desktop offers Copy, Tab / ⌥Tab type nothing in the editor); History \| Stats tabs with Tab, 7 days / 30 days / All, bar hover tip, menu bar Stats and History items, History chip during a dictation then a click on Stats, Tab inert while editing, `xhisper --stats` |
 | Double tap of the hotkey opens History (↩ then pastes the newest) | ✅ (2026-10-18: recording cancelled, pill rises into History, ↩ pastes; `xhisper-hotkey`) | ✅ (2026-10-19: recording cancelled, pill rises into History, ↩ pastes; TextEdit and the Claude app; iTerm2 / Chrome ⏳ not tried) |
 | Pill redesign (points geometry, in-place Failed/No sound/Cancelled, Editing label) | ✅ (2026-10-18: real dictations; in-place No sound and the refused hand-off checked on a headless X server) | ✅ real dictations and the Cancelled → History rise (2026-10-19); in-place No sound / Failed ⏳ not watched by hand |
 | Learning from corrections (`xhisper-learn`), screen context | ✅ AT-SPI | ✅ Accessibility API in TextEdit; Terminal.app exposes its text (read check only); iTerm2: screen context ✅, learning watcher attaches (a correction there not yet tested). Chrome/Electron: not forced, same limit as Linux |
@@ -234,9 +237,9 @@ System Settings → Privacy & Security, enable **Xhisper** in:
 ### 5. Dictate
 
 Press **Option**, then **Control**: speak, then Option, Control again to paste. Or hold it: keep Control down (0.4 s or more) while you speak, and the recording stops when you let go.
-Escape cancels. `xhisper --history` (or double-clicking Xhisper.app) shows past dictations.
+Escape cancels. `xhisper --history` (or double-clicking Xhisper.app) shows past dictations, `xhisper --stats` the same window on its Stats tab.
 
-Or use the **menu bar button** (the xhisper mark, started at login): click it to start dictating, click again to stop and paste. It turns coral while recording and dims while the text is transcribed. **Option-click** it (or a middle click, or right-click → *Stop and send (Return)*) to stop and press Return after the paste, which sends a chat message or a Claude Code prompt. Tick *Send with Enter every time* in the right-click menu to make every stop from the button send (kept in `~/.local/state/xhisper/tray.json`, same file as Linux). *Quit menu bar button* hides it until the next login; `launchctl kickstart gui/$(id -u)/io.github.abszar.xhisper.menubar` brings it back.
+Or use the **menu bar button** (the xhisper mark, started at login): click it to start dictating, click again to stop and paste. It turns coral while recording and dims while the text is transcribed. **Option-click** it (or a middle click, or right-click → *Stop and send (Return)*) to stop and press Return after the paste, which sends a chat message or a Claude Code prompt. Tick *Send with Enter every time* in the right-click menu to make every stop from the button send (kept in `~/.local/state/xhisper/tray.json`, same file as Linux). *History* and *Stats* in that menu open the window on that tab. *Quit menu bar button* hides it until the next login; `launchctl kickstart gui/$(id -u)/io.github.abszar.xhisper.menubar` brings it back.
 
 The order matters: Control then Option does nothing. Shortcuts that start with Option (say Ctrl+Opt+arrow pressed Option first) also toggle a recording, so press Control first for those, same as on Linux.
 
@@ -262,18 +265,37 @@ stop and transcribe. It runs `xhisper --toggle`, which records until the next
 **Cancel:** press **Escape** while recording. The recording is discarded and
 `cancel-sound` plays.
 
-**History:** `xhisper --history` (on macOS also a double tap of the Option→Control hotkey) opens a window with your last dictations
-(newest first). **Copy** puts an entry on the clipboard; **Edit** turns it into
-a field you fix and save. On macOS, when a text field had the focus as the
-window opened, **Paste** closes the window and pastes the entry into that field
-(Enter does it for the highlighted entry, ↑/↓ move the highlight); there the
-actions show on hover, a saved edit confirms with a toast, and new dictations
-appear while the window is open. The Recording and No sound pills (on macOS
+**History:** `xhisper --history` (or a double tap of the Alt→Ctrl hotkey, Option→Control on macOS)
+opens a window with your last dictations, newest first. On macOS it has two
+tabs, **History** and **Stats**; **Tab** flips between them. History lists your
+dictations on the left, grouped by day, one line each (the app's icon, the
+first line, the time); the selected one shows in full on the right with its
+buttons always in the same place: **Paste** (when a text field had the focus as
+the window opened: it closes the window and pastes into that field), **Copy**
+and **Edit**. ↑/↓ move the selection, Enter pastes it (copies it when there is
+nothing to paste into), Esc closes. **Edit** turns the text into a field you fix
+and save (Enter saves, Shift+Enter adds a line); a toast confirms, and new
+dictations appear at the top while the window is open. On Linux the window is
+still a single list (Copy, Edit and Paste on each entry, ↑/↓ and Enter the
+same); the two tabs are not ported there yet. The Recording and No sound pills (on macOS
 also Failed and Cancelled) carry a **History** chip: clicking it while recording
 stops listening (like a cancel) and the pill slides into the history window. Kept: the last
 `history-size` dictations (default 20, `0` keeps none) in
-`~/.local/state/xhisper/history.jsonl`, readable only by you. **Edit** fixes a
-dictation in place and learns the words you corrected.
+`~/.local/state/xhisper/history.jsonl`, readable only by you, each with the app
+it was pasted into. **Edit** fixes a dictation in place and learns the words you corrected.
+
+**Stats (macOS):** `xhisper --stats`, the menu bar's **Stats** item, or Tab in
+the History window shows how much you dictate over the last 7 days, 30 days or
+all time: the words pasted, how long you spoke and how long typing them would
+have taken (at `typing-wpm` words a minute, default 40), a bar per day (per
+week for All; hover one for its numbers), your dictations, words a minute and
+the usual time from stop to paste, the apps you dictate into, what xhisper did
+(words auto-edit trimmed, words learned, silent takes dropped, failures) and
+your languages. Each dictation adds one line to
+`~/.local/state/xhisper/stats.jsonl`, readable only by you and never trimmed,
+with counts and timings only, never your text; `stats : false` writes nothing.
+On Linux the file is written too, but `xhisper --stats` says the window is
+macOS only for now.
 
 **Learning words:** with `learn-words : true`, xhisper follows the field it
 pasted into for a minute (through AT-SPI on Linux or the Accessibility API on macOS). Replace a
