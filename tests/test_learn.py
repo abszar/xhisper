@@ -392,6 +392,45 @@ class FocusRules(unittest.TestCase):
         self.assertIsNone(learn.parse_cardinal("_NET_WM_PID:  not found.\n"))
 
 
+class ActiveWindow(unittest.TestCase):
+    """active_window_or_none(): "nowindow" only on a positive answer from X."""
+
+    def run_with(self, answers):
+        calls = []
+
+        def fake(argv):
+            calls.append(argv[:2])
+            return answers.get(tuple(argv[:2]) if argv[0] == "xdotool" else (argv[0], argv[-1]))
+        old_call, old_env = learn.x_call, dict(os.environ)
+        learn.x_call = fake
+        os.environ.update(DISPLAY=":0", XDG_SESSION_TYPE="x11")
+        try:
+            return learn.active_window_or_none()
+        finally:
+            learn.x_call = old_call
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    NONE = {("xprop", "_NET_ACTIVE_WINDOW"): "_NET_ACTIVE_WINDOW: window id # 0x0\n",
+            ("xdotool", "getwindowfocus"): "65011716\n"}
+
+    def test_wm_owned_focus_is_nowindow(self):
+        answers = {**self.NONE, ("xprop", "WM_CLASS"): "WM_CLASS:  not found.\n"}
+        self.assertEqual(self.run_with(answers), ("nowindow", None))
+
+    def test_client_focus_is_doubt(self):
+        answers = {**self.NONE, ("xprop", "WM_CLASS"): 'WM_CLASS(STRING) = "a", "A"\n'}
+        self.assertEqual(self.run_with(answers), ("failed", None))
+
+    def test_failed_class_read_is_doubt(self):
+        # xprop timed out, BadWindow, or missing: never "nothing has the keys".
+        self.assertEqual(self.run_with({**self.NONE, ("xprop", "WM_CLASS"): None}), ("failed", None))
+
+    def test_failed_reads(self):
+        self.assertEqual(self.run_with({}), ("failed", None))
+        self.assertEqual(self.run_with({("xprop", "_NET_ACTIVE_WINDOW"): "_NET_ACTIVE_WINDOW: window id # 0x0\n"}),
+                         ("failed", None))
+
 class FocusAtspi(FakeAtspi):
     class StateType:
         ACTIVE, FOCUSED, EDITABLE = "ACTIVE", "FOCUSED", "EDITABLE"

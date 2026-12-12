@@ -824,11 +824,13 @@ def parse_cardinal(out):
 
 
 def x_call(argv):
+    """stdout of a short X helper, None when it failed, timed out or is missing:
+    a failure is never read as an answer."""
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=FOCUS_CALL_SECONDS)
-        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
 
 
 def active_window_or_none():
@@ -836,19 +838,21 @@ def active_window_or_none():
     positively says no client has the keys, ("failed", None) otherwise."""
     if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):
         return ("failed", None)
-    wid = parse_active_window(x_call(["xprop", "-root", "-notype", "_NET_ACTIVE_WINDOW"]))
+    wid = parse_active_window(x_call(["xprop", "-root", "-notype", "_NET_ACTIVE_WINDOW"]) or "")
     if wid is None:
         return ("failed", None)
     if wid == 0:
         # No active window (the desktop, an empty workspace). The keys may
         # still sit in a client that is not "active": only a focus window
         # without WM_CLASS (the window manager's own) counts as nothing.
-        focus = x_call(["xdotool", "getwindowfocus"]).strip()
+        focus = (x_call(["xdotool", "getwindowfocus"]) or "").strip()
         if not focus.isdigit():
             return ("failed", None)
+        # xprop answered and the window has no WM_CLASS ("not found."): a
+        # failed or timed-out xprop is doubt, never "nothing has the keys".
         klass = x_call(["xprop", "-id", focus, "WM_CLASS"])
-        return ("nowindow", None) if "=" not in klass else ("failed", None)
-    pid = parse_cardinal(x_call(["xprop", "-id", hex(wid), "-notype", "_NET_WM_PID"]))
+        return ("nowindow", None) if klass and "=" not in klass else ("failed", None)
+    pid = parse_cardinal(x_call(["xprop", "-id", hex(wid), "-notype", "_NET_WM_PID"]) or "")
     return ("pid", pid) if pid else ("failed", None)
 
 
