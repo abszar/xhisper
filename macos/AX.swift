@@ -43,24 +43,28 @@ enum AXCommand {
     }
 
     /// Whether the app's focused element takes typed text (the History
-    /// window's Paste button shows only then).
+    /// window's Paste button shows only then). The rule is
+    /// FocusLogic.takesText; facts that cannot change its answer are not read.
     static func hasFocusedTextField(_ pid: pid_t) -> Bool {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         guard let el = element(copy(app, kAXFocusedUIElementAttribute)) else { return false }
         let role = (copy(el, kAXRoleAttribute) as? String) ?? ""
-        if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) { return true }
-        if copy(el, "AXEditableAncestor") != nil { return true }  // web contenteditable
-        // Other roles with a settable text value (custom editors). Controls whose
-        // value is a number or a choice are settable too, but take no typing.
-        if nonTextRoles.contains(role) || !(copy(el, kAXValueAttribute) is String) { return false }
-        var settable: DarwinBoolean = false
-        return AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success
-            && settable.boolValue
+        let t = textFacts(el, role: role)
+        return FocusLogic.takesText(role: role, editableAncestor: t.editable, stringValue: t.string, settable: t.settable)
     }
 
-    static let nonTextRoles: Set<String> = ["AXSlider", "AXIncrementor", "AXCheckBox", "AXRadioButton",
-                                            "AXPopUpButton", "AXDisclosureTriangle", "AXScrollBar"]
+    /// takesText's three element facts, read lazily: a text role needs none,
+    /// an editable ancestor ends it, the value (possibly a long text) is read
+    /// only when it can still decide. What is skipped cannot change the answer.
+    static func textFacts(_ el: AXUIElement, role: String) -> (editable: Bool, string: Bool, settable: Bool) {
+        if FocusLogic.textRoles.contains(role) { return (false, false, false) }
+        if copy(el, "AXEditableAncestor") != nil { return (true, false, false) }  // web contenteditable
+        if FocusLogic.nonTextRoles.contains(role) || !(copy(el, kAXValueAttribute) is String) { return (false, false, false) }
+        var settable: DarwinBoolean = false
+        let ok = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success
+        return (false, true, ok && settable.boolValue)
+    }
 
     /// Give the keys back to `pid`'s window. A non-activating panel takes the
     /// keyboard without deactivating the user's app; once the panel is gone
@@ -118,5 +122,95 @@ enum AXCommand {
             emit(el.flatMap(snapshot) ?? [:])
         }
         return 0
+    }
+}
+
+// `Xhisper focus`: does a text field have the focus? One line on stdout,
+// `VERDICT ROLE BUNDLE_ID` (FocusLogic.line), never any field text or window
+// title. Capped at FocusLogic.capSeconds: a watchdog answers `unknown - -`.
+extension AXCommand {
+    /// The raw AXError beside the value: `.noValue` ("no focused element")
+    /// and a failed read lead to different verdicts.
+    static func read(_ el: AXUIElement, _ attr: String) -> (AXError, CFTypeRef?) {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(el, attr as CFString, &value)
+        return (err, err == .success ? value : nil)
+    }
+
+    static func capped(_ el: AXUIElement) -> AXUIElement {
+        AXUIElementSetMessagingTimeout(el, FocusLogic.axTimeout)
+        return el
+    }
+
+    static func focusFacts() -> FocusFacts {
+        guard AXIsProcessTrusted() else { return FocusFacts(trusted: false) }
+        var (err, value) = read(capped(AXUIElementCreateSystemWide()), kAXFocusedUIElementAttribute)
+        if element(value) == nil {
+            // Nothing system-wide (no Spotlight-like panel): ask the frontmost app.
+            guard let app = NSWorkspace.shared.frontmostApplication else { return FocusFacts(read: .failed) }
+            let bundleID = app.bundleIdentifier ?? ""
+            let appElement = capped(AXUIElementCreateApplication(app.processIdentifier))
+            (err, value) = read(appElement, kAXFocusedUIElementAttribute)
+            if err == .noValue {
+                let hasWindow = element(copy(appElement, kAXFocusedWindowAttribute)) != nil
+                    || element(copy(appElement, kAXMainWindowAttribute)) != nil
+                return FocusFacts(read: .none, hasWindow: hasWindow, bundleID: bundleID)
+            }
+            guard err == .success, element(value) != nil else { return FocusFacts(read: .failed, bundleID: bundleID) }
+        }
+        guard let el = element(value).map(capped) else { return FocusFacts(read: .failed) }
+        var facts = FocusFacts()
+        var pid: pid_t = 0
+        if AXUIElementGetPid(el, &pid) == .success {
+            facts.bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        }
+        if facts.bundleID.isEmpty { facts.bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "" }
+        let (roleErr, role) = read(el, kAXRoleAttribute)
+        // A role that times out or an element already gone is a failed read;
+        // an element with no role is merely odd (unknown by the rules).
+        if roleErr != .success && roleErr != .noValue && roleErr != .attributeUnsupported {
+            facts.read = .failed
+            return facts
+        }
+        facts.role = (role as? String) ?? ""
+        (facts.editableAncestor, facts.stringValue, facts.settable) = textFacts(el, role: facts.role)
+        if facts.role == "AXWebArea" {
+            var count: CFIndex = 0
+            if AXUIElementGetAttributeValueCount(el, kAXChildrenAttribute as CFString, &count) == .success {
+                facts.childCount = count
+            }
+        }
+        return facts
+    }
+
+    /// `focus [--stall SECONDS]` (--stall: sleep before reading, to test the cap).
+    static func focus(_ args: [String]) -> Int32 {
+        let once = OneLine()
+        DispatchQueue.global().asyncAfter(deadline: .now() + FocusLogic.capSeconds) {
+            if once.write(FocusLogic.line(.unknown, role: "", bundleID: "")) { exit(0) }
+        }
+        if let i = args.firstIndex(of: "--stall"), i + 1 < args.count, let seconds = Double(args[i + 1]) {
+            Thread.sleep(forTimeInterval: seconds)
+        }
+        let facts = focusFacts()
+        once.write(FocusLogic.line(FocusLogic.verdict(facts), role: facts.role, bundleID: facts.bundleID))
+        return 0
+    }
+}
+
+/// The watchdog and the normal answer race: whichever comes first writes the
+/// only line.
+final class OneLine {
+    private let lock = NSLock()
+    private var written = false
+
+    @discardableResult
+    func write(_ line: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if written { return false }
+        written = true
+        FileHandle.standardOutput.write(Data((line + "\n").utf8))
+        return true
     }
 }

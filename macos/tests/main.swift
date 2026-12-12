@@ -596,6 +596,44 @@ check(IconPalette.barColor(from: IconPalette.ink, to: claudeBar, progress: 1, pa
       && IconPalette.barColor(from: IconPalette.RGB(0, 0, 0), to: IconPalette.RGB(100, 200, 50), progress: 0.5, paletteMix: 1, coralMix: 0) == IconPalette.RGB(50, 100, 25),
       "app switch: each bar crossfades to its new colour")
 
+// --- FocusLogic (clipboard fallback: field / nofield / unknown; spec 2026-12-11) ---
+func focus(_ role: String, app: String = "com.example.app", editable: Bool = false, string: Bool = false, settable: Bool = false, children: Int = 0) -> FocusVerdict {
+    FocusLogic.verdict(FocusFacts(bundleID: app, role: role, editableAncestor: editable, stringValue: string, settable: settable, childCount: children))
+}
+for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] { check(focus(role) == .field, "\(role): field") }
+check(focus("AXGroup", editable: true) == .field && focus("AXWebArea", editable: true, children: 4) == .field, "web contenteditable, an editable page: field")
+check(focus("AXLayoutArea", string: true, settable: true) == .field, "custom editor with a settable text value: field")
+check(focus("AXSlider", string: true, settable: true) == .nofield && focus("AXCheckBox", string: true, settable: true) == .nofield, "a settable value on a slider or checkbox is not text")
+for role in ["AXButton", "AXPopUpButton", "AXLink", "AXImage", "AXList", "AXOutline", "AXTable", "AXRow", "AXTabGroup", "AXMenuItem"] {
+    check(focus(role) == .nofield, "\(role) focused: nofield")
+}
+check(FocusLogic.inertRoles.isSuperset(of: FocusLogic.nonTextRoles), "every slider-like role is inert")
+check(focus("AXWebArea", children: 4) == .nofield && focus("AXWebArea") == .unknown, "a web page with a live tree: nofield; an empty web area proves nothing")
+for role in ["AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXCell", "AXStaticText", "AXUnknown", "AXApplication", ""] {
+    check(focus(role) == .unknown, "\(role.isEmpty ? "no role" : role): unknown (containers, custom-drawn apps, spreadsheet cells paste as today)")
+}
+let finderID = "com.apple.finder"
+check(focus("AXScrollArea", app: finderID) == .nofield && focus("AXGroup", app: finderID) == .nofield && focus("", app: finderID) == .nofield, "Finder is native: anything but a field is nofield (the desktop)")
+check(focus("AXTextField", app: finderID) == .field, "renaming a file in Finder: field")
+check(FocusLogic.verdict(FocusFacts(trusted: false, bundleID: finderID, role: "AXButton")) == .unknown, "no Accessibility permission: unknown")
+check(FocusLogic.verdict(FocusFacts(read: .failed, bundleID: finderID)) == .unknown && FocusLogic.verdict(FocusFacts(read: .failed, role: "AXButton")) == .unknown,
+      "a failed or timed-out read: unknown, even in Finder")
+check(FocusLogic.verdict(FocusFacts(read: .none, hasWindow: false)) == .nofield, "no focused element and no window: nothing is focused")
+check(FocusLogic.verdict(FocusFacts(read: .none, hasWindow: true)) == .unknown, "a window but no readable focus: unknown")
+check(FocusLogic.verdict(FocusFacts(read: .none, hasWindow: true, bundleID: finderID)) == .nofield, "Finder with nothing focused")
+check(FocusLogic.verdict(FocusFacts(read: .none, hasWindow: false, role: "AXTextField")) == .nofield, "an element's facts are ignored when none was read")
+func takes(_ role: String, _ editable: Bool, _ string: Bool, _ settable: Bool) -> Bool {
+    FocusLogic.takesText(role: role, editableAncestor: editable, stringValue: string, settable: settable)
+}
+check(takes("AXTextField", false, false, false) && takes("AXSearchField", false, false, false) && takes("AXGroup", true, false, false) && takes("AXLayoutArea", false, true, true),
+      "History's Paste rule: text roles, an editable ancestor, a settable text value")
+check(!takes("AXSlider", false, true, true) && !takes("AXScrollBar", false, true, true) && !takes("AXGroup", false, true, false)
+      && !takes("AXGroup", false, false, true) && !takes("", false, false, false), "History's Paste rule: not sliders and the like, not a value that is not settable text")
+check(FocusLogic.line(.nofield, role: "AXList", bundleID: "com.apple.finder") == "nofield AXList com.apple.finder"
+      && FocusLogic.line(.unknown, role: "", bundleID: "") == "unknown - -" && FocusLogic.line(.field, role: "AX Text", bundleID: "a b") == "field AX_Text a_b",
+      "probe output: three words, - for none")
+check(FocusLogic.capSeconds == 0.3 && FocusLogic.axTimeout == 0.25, "probe capped at 0.3 s")
+
 // --- MenuBarLogic ---
 check(menuBarState(pipelineLive: false, wavAge: 0.1) == .idle, "menu bar: no live run is idle")
 check(menuBarState(pipelineLive: true, wavAge: 0.2) == .recording, "menu bar: growing WAV is recording")
