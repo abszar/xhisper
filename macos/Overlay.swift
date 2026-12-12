@@ -50,22 +50,25 @@ private func now() -> Double { ProcessInfo.processInfo.systemUptime }
 /// `-g` keeps LaunchServices from activating Xhisper: the window is a
 /// non-activating panel that takes the keys itself, so the user's app stays
 /// frontmost and Paste lands there without switching apps.
-func launchHistory() {
+/// `stats`: open on the Stats tab (`history --stats`; an open window switches
+/// to Stats on its SIGUSR2).
+func launchHistory(stats: Bool = false) {
     // The app the user was typing in (this pill never takes focus): the
     // window offers Paste into it.
     if let front = NSWorkspace.shared.frontmostApplication {
         setenv("XHISPER_PASTE_PID", String(front.processIdentifier), 1)
     }
     let env = ProcessInfo.processInfo.environment
+    let args = stats ? ["history", "--stats"] : ["history"]
     let bundle = Bundle.main.bundlePath
     if bundle.hasSuffix(".app") {
         var argv = ["/usr/bin/open", "-g", "-n", "-a", bundle]
-        for key in ["XHISPER_HISTORY_FILE", "XHISPER_LEARN", "XHISPER_RUNTIME_DIR", "XHISPER_PASTE_PID"] {
+        for key in ["XHISPER_HISTORY_FILE", "XHISPER_STATS_FILE", "XHISPER_LEARN", "XHISPER_RUNTIME_DIR", "XHISPER_PASTE_PID"] {
             if let v = env[key], !v.isEmpty { argv += ["--env", "\(key)=\(v)"] }
         }
-        spawnDetached(argv + ["--args", "history"])
+        spawnDetached(argv + ["--args"] + args)
     } else {
-        spawnDetached([CommandLine.arguments[0], "history"])
+        spawnDetached([CommandLine.arguments[0]] + args)
     }
 }
 

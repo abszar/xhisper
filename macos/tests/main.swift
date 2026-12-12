@@ -616,6 +616,8 @@ check(menuBarAction(.plain, live: true, sendAlways: true) == .send, "click: send
 check(menuBarAction(.send, live: true, sendAlways: false) == .send
       && menuBarAction(.send, live: false, sendAlways: false) == .toggle, "click: Option-click sends a live run, starts otherwise")
 check(menuBarAction(.menu, live: true, sendAlways: true) == .showMenu, "click: right click opens the menu")
+check(menuBarMenuTitles(live: false) == ["Start dictation", "Stop and send (Return)", "Send with Enter every time", "-", "History", "Stats", "-", "Quit menu bar button"], "menu: Stats under History")
+check(menuBarMenuTitles(live: true).first == "Stop dictation", "menu: live run")
 var clickGuard = ClickGuard()
 check(clickGuard.accept(at: 10) && !clickGuard.accept(at: 10.2) && clickGuard.accept(at: 10.4), "click guard: 0.35 s debounce")
 let traySettings = tmpRoot + "/state/xhisper/tray.json"

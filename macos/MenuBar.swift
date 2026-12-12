@@ -4,8 +4,8 @@ import AppKit
 // Click: `xhisper --toggle` (start, then stop and paste). Option-click or a
 // middle click on a live run: `xhisper --send` (Return after the paste).
 // Right click or Control-click: the menu (Start/Stop, Stop and send, the
-// "Send with Enter every time" checkbox, History, Quit). The decisions are in
-// MenuBarLogic.swift (selftested). Started at login by the LaunchAgent
+// "Send with Enter every time" checkbox, History, Stats, Quit). The decisions
+// are in MenuBarLogic.swift (selftested). Started at login by the LaunchAgent
 // io.github.abszar.xhisper.menubar; one instance per user (flock). Quit exits
 // 0, which the agent does not restart (KeepAlive only on failure).
 //
@@ -162,15 +162,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
-        let toggle = NSMenuItem(title: live ? "Stop dictation" : "Start dictation", action: #selector(menuToggle), keyEquivalent: "")
-        let send = NSMenuItem(title: "Stop and send (Return)", action: #selector(menuSend), keyEquivalent: "")
-        send.isEnabled = live
-        let always = NSMenuItem(title: "Send with Enter every time", action: #selector(menuSendAlways), keyEquivalent: "")
-        always.state = sendAlways ? .on : .off
-        let history = NSMenuItem(title: "History", action: #selector(menuHistory), keyEquivalent: "")
-        let quit = NSMenuItem(title: "Quit menu bar button", action: #selector(menuQuit), keyEquivalent: "")
-        for entry in [toggle, send, always, .separator(), history, .separator(), quit] {
+        // Titles and order from menuBarMenuTitles (selftested); actions by position.
+        let actions: [Selector?] = [#selector(menuToggle), #selector(menuSend), #selector(menuSendAlways), nil,
+                                    #selector(menuHistory), #selector(menuStats), nil, #selector(menuQuit)]
+        for (title, action) in zip(menuBarMenuTitles(live: live), actions) {
+            let entry = title == "-" ? NSMenuItem.separator() : NSMenuItem(title: title, action: action, keyEquivalent: "")
             entry.target = self
+            if action == #selector(menuSend) { entry.isEnabled = live }
+            if action == #selector(menuSendAlways) { entry.state = sendAlways ? .on : .off }
             menu.addItem(entry)
         }
         // Attached only while it is shown, so a plain click keeps reaching clicked(_:).
@@ -198,6 +197,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc func menuHistory() { launchHistory() }
+
+    @objc func menuStats() { launchHistory(stats: true) }
 
     @objc func menuQuit() {
         log("quit from the menu")

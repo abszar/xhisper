@@ -47,6 +47,13 @@ func menuBarAction(_ click: MenuBarClick, live: Bool, sendAlways: Bool) -> MenuB
     }
 }
 
+/// The right-click menu, top to bottom ("-" is a separator). Stats sits
+/// under History.
+func menuBarMenuTitles(live: Bool) -> [String] {
+    [live ? "Stop dictation" : "Start dictation", "Stop and send (Return)", "Send with Enter every time",
+     "-", "History", "Stats", "-", "Quit menu bar button"]
+}
+
 /// A second click within 0.35 s is part of the first: one action, never a
 /// start followed at once by a stop.
 struct ClickGuard {

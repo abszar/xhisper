@@ -266,5 +266,18 @@ class Language(StateDir):
         self.assertFalse(asked)
 
 
+class Usage(unittest.TestCase):
+    def test_help_lists_stats(self):
+        # The script sources ~/.env and creates its runtime dir before --help
+        # exits: point both at a throwaway dir, never the real home.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        env = dict(os.environ, HOME=tmp, XHISPER_RUNTIME_DIR=os.path.join(tmp, "run"),
+                   XDG_STATE_HOME=os.path.join(tmp, "state"), XDG_CONFIG_HOME=os.path.join(tmp, "config"))
+        r = subprocess.run([BASH, SCRIPT, "--help"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--stats", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
