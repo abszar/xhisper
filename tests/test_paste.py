@@ -129,7 +129,9 @@ class LeaveInClipboard(Dir):
             open(self.p("submit"), "w").close()
         body = ('LOGFILE="$S/log" STATS_FILE="$S/xhisper/stats.jsonl" stats=true STATS_DONE=0 OS=$(uname) '
                 'RUNTIME_DIR="$S"\n'
-                'CLIP_COPY="$S/clip"\n'
+                # A function, so the copy sees the shell's SAVED_CLIPBOARD at that moment.
+                'clipfn() { printf \'%s\' "$SAVED_CLIPBOARD" > "$S/saved-at-copy"; "$S/clip"; }\n'
+                'CLIP_COPY=clipfn\n'
                 'show_status() { printf \'%s\\n\' "$*" >> "$S/status"; }\n'
                 'XHISPER_APP="$S/app" XHISPER_LEARN="$S/learn"\n'
                 'TRANSCRIPTION="$T" RAW_WORDS=6 ACTIVE_CLASS=com.apple.finder RECORDING_DURATION=4.2 '
@@ -151,6 +153,12 @@ class LeaveInClipboard(Dir):
 
     def test_previous_clipboard_not_restored(self):
         self.assertEqual(self.leave(), "[][1]")
+
+    def test_saved_clipboard_dropped_before_the_copy(self):
+        # A SIGTERM between the copy and the reset must not restore the old clipboard.
+        self.leave()
+        with open(self.p("saved-at-copy"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "")
 
     def test_no_enter_for_send(self):
         self.leave(submit=True)

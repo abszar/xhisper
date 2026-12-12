@@ -565,9 +565,10 @@ probe_focus() {
 # No text field to paste into: the dictation stays in the clipboard, as it is
 # (no smart space), and the pill says so. No keystroke, no Return, no watcher.
 leave_in_clipboard() {
-  printf '%s' "$TRANSCRIPTION" | $CLIP_COPY
   # cleanup() puts a saved clipboard back on exit: not over the dictation.
+  # Dropped before the copy, so a signal in between cannot restore it either.
   SAVED_CLIPBOARD=""
+  printf '%s' "$TRANSCRIPTION" | $CLIP_COPY
   STOP_TO_PASTE=$(elapsed_since "$STOP_TIME")
   if [ -f "$SUBMITFILE" ]; then
     rm -f "$SUBMITFILE"

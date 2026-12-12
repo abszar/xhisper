@@ -153,6 +153,9 @@ extension AXCommand {
     static func focusFacts() -> FocusFacts {
         guard AXIsProcessTrusted() else { return FocusFacts(trusted: false) }
         var (err, value) = read(capped(AXUIElementCreateSystemWide()), kAXFocusedUIElementAttribute)
+        // A system-wide read that errors (a timeout) is doubt: never fall back
+        // on the frontmost app, whose answer could be a no.
+        guard FocusLogic.answered(err.rawValue) else { return FocusFacts(read: .failed) }
         if element(value) == nil {
             // Nothing system-wide (no Spotlight-like panel): ask the frontmost app.
             guard let app = NSWorkspace.shared.frontmostApplication else { return FocusFacts(read: .failed) }
@@ -174,10 +177,10 @@ extension AXCommand {
         guard let el = element(value).map(capped) else { return FocusFacts(read: .failed) }
         var facts = FocusFacts()
         var pid: pid_t = 0
+        // No pid, no app: empty, never the frontmost app's (it could be Finder).
         if AXUIElementGetPid(el, &pid) == .success {
             facts.bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
         }
-        if facts.bundleID.isEmpty { facts.bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "" }
         let (roleErr, role) = read(el, kAXRoleAttribute)
         // A role that times out or an element already gone is a failed read;
         // an element with no role is merely odd (unknown by the rules).
