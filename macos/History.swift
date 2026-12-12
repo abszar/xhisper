@@ -20,12 +20,20 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     let card = NSVisualEffectView()
     let header = HeaderView()
     let footer = FooterView()
+    /// The tab shown (spec "Window"): History, or Stats from `--stats` / SIGUSR2.
+    var tab: WindowTab = .history
+    var tabMotion: Tween?
+    /// The History tab's view: both panes, their empty state, the "N new"
+    /// chip and the toasts, which hide with it.
+    let historyPane = NSView()
+    let statsView = StatsView()
+    /// The Stats range: 30 days on open.
+    var statsRange: StatsRange = .month
     /// Left pane, its 1 pt line, right pane; hidden together for the empty state.
     let list = HistoryListView()
     let divider = NSView()
     let detail = HistoryDetailView()
-    var emptyView: NSView!
-    var emptyBody: NSTextField!
+    let emptyView = EmptyStateView()
     var entries: [HistoryEntry] = []
     /// history-size from xhisperrc, read on every rebuild (footer, empty state).
     var historySize = 20
@@ -178,8 +186,9 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         buildCard(in: root)
     }
 
-    /// Material, tint and edge (A9 §1), then header; list (274) | 1 pt line |
-    /// detail, or the empty state across both; footer.
+    /// Material, tint and edge (A9 §1), then header; the History tab (list
+    /// (274) | 1 pt line | detail, or the empty state across both) or the
+    /// Stats tab; footer.
     func buildCard(in root: NSView) {
         card.material = .hudWindow
         card.blendingMode = .behindWindow
@@ -214,16 +223,33 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         detail.onSave = { [unowned self] in self.finishEdit(save: true) }
         detail.onCancel = { [unowned self] in self.finishEdit(save: false) }
 
-        emptyView = makeEmptyView()
+        emptyView.isHidden = true
         header.close.action = { [unowned self] in self.closeAnimated() }
+        header.tabs.onSelect = { [unowned self] in self.setTab($0 == 1 ? .stats : .history) }
+        header.range.selected = StatsRange.allCases.firstIndex(of: statsRange) ?? 1
+        header.range.onSelect = { [unowned self] in
+            self.statsRange = StatsRange.allCases[$0]
+            self.refreshStats()
+        }
 
         newChip.isHidden = true
         newChip.action = { [unowned self] in self.hideNewChip(); self.list.scrollToTop() }
-        for v in [list, divider, detail, emptyView!, header, footer, newChip] { card.addSubview(v) }
+        historyPane.translatesAutoresizingMaskIntoConstraints = false
+        historyPane.wantsLayer = true
+        for v in [list, divider, detail, emptyView, newChip] as [NSView] { historyPane.addSubview(v) }
+        for v in [historyPane, statsView, header, footer] as [NSView] { card.addSubview(v) }
         newChipTop = newChip.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8)
         NSLayoutConstraint.activate([
             newChip.centerXAnchor.constraint(equalTo: list.centerXAnchor),
             newChipTop,
+            historyPane.topAnchor.constraint(equalTo: header.bottomAnchor),
+            historyPane.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            historyPane.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            historyPane.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            statsView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            statsView.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            statsView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            statsView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             card.topAnchor.constraint(equalTo: root.topAnchor),
             card.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             card.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -255,43 +281,66 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
             emptyView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             emptyView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
         ])
+        applyTab(animated: false)
     }
 
-    /// A6: seven bars, title, one line of help (with the real history-size);
-    /// centred across both panes, raised 22 pt.
-    func makeEmptyView() -> NSView {
-        let bars = BarsView(heights: [6, 10, 15, 20, 15, 10, 6], barWidth: 4, gap: 3, radius: 2,
-                            color: HistoryStyle.inkPrimary.withAlphaComponent(0.35), boxHeight: 28)
-        let title = HistoryStyle.label("No dictations yet", HistoryStyle.font(13, .semibold),
-                                       HistoryStyle.inkPrimary.withAlphaComponent(0.9))
-        let body = NSTextField(wrappingLabelWithString: "")
-        body.isSelectable = false
-        body.preferredMaxLayoutWidth = 250
-        body.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
-        emptyBody = body
-        let stack = NSStackView(views: [bars, title, body])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 6
-        stack.setCustomSpacing(14, after: bars)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let area = NSView()
-        area.translatesAutoresizingMaskIntoConstraints = false
-        area.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: area.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: area.centerYAnchor, constant: -22),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: area.leadingAnchor, constant: 40),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: area.trailingAnchor, constant: -40),
-        ])
-        area.isHidden = true
-        return area
-    }
-
-    /// Footer: the hints for the state, and "N of {history-size} kept".
+    /// Footer: the hints for the tab and state; "N of {history-size} kept",
+    /// or on Stats "Counts only, never your text".
     func updateFooter() {
-        let hints = HistoryLayout.footerHints(editing: editing != nil, empty: entries.isEmpty, pasteTarget: pasteTarget != nil)
-        footer.setHints(hints, trailingText: HistoryLayout.keptLabel(count: entries.count, size: historySize))
+        let hints = HistoryLayout.footerHints(tab: tab, editing: editing != nil, empty: entries.isEmpty,
+                                              pasteTarget: pasteTarget != nil)
+        footer.setHints(hints, trailingText: HistoryLayout.footerText(tab: tab, count: entries.count, size: historySize))
+    }
+
+    // MARK: Tabs (spec "Window")
+
+    /// Show `new` (a segment click, Tab, a raise): crossfade the two views,
+    /// the range control and the footer follow. Never under an open edit.
+    /// Nothing here asks for the keys: a switch made while a dictation runs
+    /// leaves them with the user's app.
+    func setTab(_ new: WindowTab, animated: Bool = true) {
+        guard new != tab, editing == nil else { return }
+        tab = new
+        // The hidden tab must not keep the focus (a selection in the right pane).
+        window.makeFirstResponder(nil)
+        applyTab(animated: animated)
+    }
+
+    /// Show the current tab: 150 ms crossfade (curve std), none with Reduce Motion.
+    func applyTab(animated: Bool) {
+        let shown: NSView = tab == .history ? historyPane : statsView
+        let hidden: NSView = tab == .history ? statsView : historyPane
+        header.tabs.selected = tab == .history ? 0 : 1
+        header.range.isHidden = tab != .stats
+        if tab == .stats { refreshStats() }
+        updateFooter()
+        tabMotion?.stop()
+        tabMotion = nil
+        let from = shown.isHidden ? 0 : shown.alphaValue
+        shown.isHidden = false
+        guard animated, !HistoryStyle.reduceMotion, !hidden.isHidden else {
+            shown.alphaValue = 1
+            hidden.isHidden = true
+            hidden.alphaValue = 1
+            return
+        }
+        let out = hidden.alphaValue
+        tabMotion = Tween(duration: 0.15, curve: .std, step: { e in
+            shown.alphaValue = from + (1 - from) * e
+            hidden.alphaValue = out * (1 - e)
+        }, done: { [weak self] in
+            hidden.isHidden = true
+            hidden.alphaValue = 1
+            self?.tabMotion = nil
+        })
+    }
+
+    /// The Stats tab for the chosen range. For now its empty state.
+    func refreshStats() {
+        let on = Config.enabled("stats", in: Config.load())
+        statsView.showEmpty(title: "No stats yet",
+                            body: on ? "Dictate something and the counts show up here. Counts only, never your text."
+                                     : "Stats are off (stats : false in xhisperrc).")
     }
 
     // Not while pasting: hiding the panel before ⌘V counts as closing the
@@ -365,9 +414,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// change, so an edited config shows without reopening.
     func readHistorySize() {
         historySize = Config.historySize(in: Config.load())
-        emptyBody.attributedStringValue = HistoryStyle.text(
-            HistoryLayout.emptyBody(size: historySize),
-            font: HistoryStyle.font(12), color: HistoryStyle.inkSecondary, lineHeight: 17, alignment: .center)
+        emptyView.set(title: "No dictations yet", body: HistoryLayout.emptyBody(size: historySize))
     }
 
     /// The right pane follows the selection.
@@ -418,8 +465,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func insertArrivals(_ file: [HistoryEntry], count: Int, keep: Int, pinned: Bool) {
         cancelCopyClose()
         targetIndex = HistoryLayout.targetAfterArrival(targetIndex, inserted: count, keep: keep, pinned: pinned)
-        // The History tab is the only one so far: Task 12 passes the real tab.
-        let motion = HistoryLayout.arrivalMotion(tabVisible: true, scrolled: list.isScrolled)
+        let motion = HistoryLayout.arrivalMotion(tabVisible: tab == .history, scrolled: list.isScrolled)
         entries = file
         readHistorySize()
         list.insert(file, count: count, keep: keep, selected: targetIndex, animated: motion.animated, now: clock())
@@ -461,20 +507,27 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     // MARK: Keyboard (A9 §8)
 
-    /// ↩ acts on the selected entry, ↑/↓ move it, esc closes. While an
-    /// entry is edited every key belongs to the editor (esc cancels it there).
+    /// Tab and ⇧Tab flip the tab (not under an edit, and the editor never
+    /// gets a tab character). On History ↩ acts on the selected entry and
+    /// ↑/↓ move it; on Stats they do nothing. esc closes. While an entry is
+    /// edited every other key belongs to the editor (esc cancels it there).
     func handleKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == 48, event.modifierFlags.intersection([.command, .control]).isEmpty {  // Tab (positional)
+            if !event.isARepeat { setTab(TabLogic.afterTabKey(tab, editing: editing != nil)) }
+            return true
+        }
         guard editing == nil else { return false }
         guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
+        let onHistory = tab == .history
         switch event.keyCode {
         case 36, 76:  // Return, keypad Enter
-            if !event.isARepeat { activateTarget() }
+            if onHistory && !event.isARepeat { activateTarget() }
             return true
         case 53:  // Escape
             closeAnimated()
             return true
-        case 126: moveTarget(by: -1); return true  // ↑
-        case 125: moveTarget(by: 1); return true   // ↓
+        case 126: if onHistory { moveTarget(by: -1) }; return true  // ↑
+        case 125: if onHistory { moveTarget(by: 1) }; return true   // ↓
         default: return false
         }
     }
@@ -607,6 +660,8 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let field = detail.editor else { return }
         editing = (entries[index], field, index)
         list.setDimmed(except: index, true)
+        header.tabs.inert = true
+        header.range.inert = true
         updateFooter()
         field.caretToEnd()
         window.makeFirstResponder(field.textView)
@@ -658,6 +713,8 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         // may have changed it), so the primary and the footer's ↩ agree.
         detail.endEdit(showing: saved ?? entry, pasteAppName: pasteAppName)
         list.setDimmed(except: index, false)
+        header.tabs.inert = false
+        header.range.inert = false
         updateFooter()
         window.makeFirstResponder(nil)
         // Dictations that landed meanwhile come in now; the selection stays
@@ -783,8 +840,9 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         if kind == .learned {
             view.onHover = { [unowned self, unowned view] in if self.toast === view { self.toastHovered($0) } }
         }
-        // Centred on the right pane, 12 above its action row.
-        card.addSubview(view)
+        // Centred on the right pane, 12 above its action row; part of the
+        // History tab, so it hides with it.
+        historyPane.addSubview(view)
         let bottom = view.bottomAnchor.constraint(equalTo: detail.actionsTop, constant: -12)
         NSLayoutConstraint.activate([
             view.centerXAnchor.constraint(equalTo: detail.centerXAnchor),
@@ -964,7 +1022,10 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.invalidateShadow()
     }
 
-    func raise() {
+    /// A second launch: SIGUSR1 asks for History, SIGUSR2 for Stats. The
+    /// window comes back with the newest selected and shows the tab asked
+    /// for, unless an edit is open.
+    func raise(asking asked: WindowTab) {
         guard !pasting else { return }  // on its way out with a paste: let it finish
         cancelCopyClose()
         // Opened again from another app: Paste now goes there.
@@ -989,6 +1050,7 @@ final class HistoryController: NSObject, NSApplicationDelegate, NSWindowDelegate
         } else if !closing {
             bringToFront(activate: activateOnOpen)
         }
+        setTab(TabLogic.afterRaise(tab, asked: asked, editing: editing != nil))
     }
 
     /// Give the keys up until the running dictation has pasted: a key panel
@@ -1035,19 +1097,25 @@ enum HistoryApp {
         // XHISPER_HISTORY_FILE, never the user's real dictations.
         switch HistoryLayout.snapshotRequest(args, env: ProcessInfo.processInfo.environment) {
         case .usage?:
-            FileHandle.standardError.write(Data("usage: XHISPER_HISTORY_FILE=FILE Xhisper history --snapshot PNG [--now YYYY-MM-DDTHH:MM:SS+ZZZZ]\n".utf8))
+            FileHandle.standardError.write(Data("usage: XHISPER_HISTORY_FILE=FILE [XHISPER_STATS_FILE=FILE] Xhisper history --snapshot PNG [--now YYYY-MM-DDTHH:MM:SS+ZZZZ] [--stats]\n".utf8))
             return 2
         case let .run(file, now)?:
-            return snapshot(to: file, now: now ?? Date())
+            return snapshot(to: file, now: now ?? Date(), tab: TabLogic.initial(args: args))
         case nil:
             break
         }
-        // A second launch raises the open window instead of opening another.
+        let tab = TabLogic.initial(args: args)
+        // A second launch raises the open window instead of opening another,
+        // on the tab it asks for.
         if let pid = readPid(pidFile), pid != getpid(), isAlive(pid),
            processArgs(pid).dropFirst().first == "history" {
-            kill(pid, SIGUSR1)
+            kill(pid, tab == .stats ? SIGUSR2 : SIGUSR1)
             return 0
         }
+        // Before the pid file names us: a raise signal arriving early must
+        // not take the default action (quit).
+        signal(SIGUSR1, SIG_IGN)
+        signal(SIGUSR2, SIG_IGN)
         writePid(pidFile)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -1059,25 +1127,30 @@ enum HistoryApp {
         controller.log("open: handed pid \(handed.map(String.init) ?? "none"), paste target \(controller.pasteTarget?.bundleIdentifier ?? "none"), return app \(controller.returnApp?.bundleIdentifier ?? "none")")
         // The pill's launch hands a pid over and comes through `open -g`: no activation.
         controller.activateOnOpen = handed == nil
+        controller.tab = tab
         app.delegate = controller
-        signal(SIGUSR1, SIG_IGN)
         signal(SIGPIPE, SIG_IGN)  // a dying xhisper-learn must not take the window down
         let raise = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-        raise.setEventHandler { controller.raise() }
+        raise.setEventHandler { controller.raise(asking: .history) }
         raise.resume()
-        withExtendedLifetime((controller, raise)) { app.run() }
+        let raiseStats = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+        raiseStats.setEventHandler { controller.raise(asking: .stats) }
+        raiseStats.resume()
+        withExtendedLifetime((controller, raise, raiseStats)) { app.run() }
         return 0
     }
 
-    /// `history --snapshot FILE [--now STAMP]`: the card at the default size,
-    /// drawn once into a PNG at 2x, from `XHISPER_HISTORY_FILE` (required).
+    /// `history --snapshot FILE [--now STAMP] [--stats]`: the card at the
+    /// default size, drawn once into a PNG at 2x, from `XHISPER_HISTORY_FILE`
+    /// (required; with `--stats`, `XHISPER_STATS_FILE` too), on `tab`.
     /// The window is never ordered in; no keys, no paste target (the
     /// primary is Copy), no pid file, no signal, no log line. 1 when the file
     /// cannot be written.
-    static func snapshot(to file: String, now: Date) -> Int32 {
+    static func snapshot(to file: String, now: Date, tab: WindowTab) -> Int32 {
         _ = NSApplication.shared
         let controller = HistoryController()
         controller.clock = { now }
+        controller.tab = tab
         controller.makeWindow()
         controller.populate()
         guard let root = controller.window.contentView else { return 1 }

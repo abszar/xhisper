@@ -162,6 +162,150 @@ final class CloseButton: PressableView {
     }
 }
 
+/// A segmented control of the header (spec "Window"): History | Stats, and the
+/// Stats range. Track padding 2, gap 2, radius 12, white 6 %; segments 20
+/// high, padding 0 10, radius 10, 12 medium in secondary ink, primary ink on
+/// hover, selected white 14 % + primary ink. A click picks a segment and
+/// calls `onSelect`; setting `selected` does not. `inert` (an edit is open):
+/// 40 % and no clicks.
+final class SegmentedControl: NSView {
+    private let segments: [Segment]
+    var onSelect: ((Int) -> Void)?
+    var selected = 0 {
+        didSet { for (i, s) in segments.enumerated() { s.isOn = i == selected } }
+    }
+    var inert = false {
+        didSet {
+            guard inert != oldValue else { return }
+            segments.forEach { $0.inert = inert }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = HistoryStyle.reduceMotion ? 0 : (inert ? 0.18 : 0.15)  // as the dimmed list rows
+                ctx.timingFunction = Curve.std.timing
+                animator().alphaValue = inert ? HistoryStyle.dim : 1
+            }
+        }
+    }
+
+    init(titles: [String]) {
+        segments = titles.map { Segment(title: $0) }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.backgroundColor = HistoryStyle.separator.cgColor  // white 6 %
+        let stack = NSStackView(views: segments)
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 2
+        stack.edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            heightAnchor.constraint(equalToConstant: 24),
+        ])
+        for (i, s) in segments.enumerated() {
+            s.action = { [unowned self] in self.pick(i) }
+        }
+        setContentHuggingPriority(.required, for: .horizontal)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioGroup)
+        selected = 0
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // The track between segments is part of the control: it does not drag the window.
+    override func mouseDown(with event: NSEvent) {}
+
+    private func pick(_ i: Int) {
+        guard !inert, i != selected else { return }
+        selected = i
+        onSelect?(i)
+    }
+
+    /// One segment: its own fill and label; the first click counts (PressableView).
+    private final class Segment: PressableView {
+        private let label: NSTextField
+        var isOn = false {
+            didSet {
+                guard isOn != oldValue else { return }
+                setAccessibilityValue(isOn ? 1 : 0)
+                stateChanged(animated: true)
+            }
+        }
+
+        init(title: String) {
+            label = HistoryStyle.label(title, HistoryStyle.font(12, .medium), HistoryStyle.inkSecondary)
+            super.init(frame: NSRect(x: 0, y: 0, width: 40, height: 20))
+            layer?.cornerRadius = 10
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.setAccessibilityElement(false)
+            addSubview(label)
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 20),
+                widthAnchor.constraint(equalTo: label.widthAnchor, constant: 20),
+                label.centerXAnchor.constraint(equalTo: centerXAnchor),
+                label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+            setAccessibilityRole(.radioButton)
+            setAccessibilityLabel(title)
+            setAccessibilityValue(0)
+            stateChanged(animated: false)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override var ringRadius: CGFloat { 10 }
+
+        override func stateChanged(animated: Bool) {
+            HistoryStyle.setFill(layer, HistoryStyle.white(isOn ? 0.14 : 0), duration: animated ? 0.08 : 0)
+            label.textColor = isOn || (hovered && !inert) ? HistoryStyle.inkPrimary : HistoryStyle.inkSecondary
+        }
+    }
+}
+
+/// An empty state (A6): seven bars, a title and one line of help, centred in
+/// its area and raised 22 pt. History's (no dictations) and Stats' (no line
+/// in the range).
+final class EmptyStateView: NSView {
+    private let title = HistoryStyle.label("", HistoryStyle.font(13, .semibold), HistoryStyle.inkPrimary.withAlphaComponent(0.9))
+    private let body = NSTextField(wrappingLabelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let bars = BarsView(heights: [6, 10, 15, 20, 15, 10, 6], barWidth: 4, gap: 3, radius: 2,
+                            color: HistoryStyle.inkPrimary.withAlphaComponent(0.35), boxHeight: 28)
+        body.isSelectable = false
+        body.preferredMaxLayoutWidth = 250
+        body.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
+        let stack = NSStackView(views: [bars, title, body])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 6
+        stack.setCustomSpacing(14, after: bars)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -22),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 40),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -40),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(title: String, body: String) {
+        self.title.stringValue = title
+        self.body.attributedStringValue = HistoryStyle.text(body, font: HistoryStyle.font(12), color: HistoryStyle.inkSecondary,
+                                                            lineHeight: 17, alignment: .center)
+    }
+}
+
 /// An action capsule of the right pane (A9 §5, §6): the primary (Paste, or
 /// Copy without a paste target; Save) and the ghost (Copy, Edit, Cancel).
 /// Copy turns into "✓ Copied" for a moment (`showCopied`): the green capsule

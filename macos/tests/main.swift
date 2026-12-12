@@ -358,10 +358,22 @@ check(HistoryLayout.emptyBody(size: 0) == "History is off (history-size : 0 in x
 check(HistoryStore.fallbackAppName("com.example.gone") == "gone" && HistoryStore.fallbackAppName("Terminal") == "Terminal", "fallback app name: last part of the id")
 check(HistoryStore.fallbackAppName("org.foo.") == "foo" && HistoryStore.fallbackAppName("") == "", "fallback app name: trailing dot, empty id")
 func hints(_ h: [(key: String, label: String)]) -> [String] { h.map { $0.key + " " + $0.label } }
-check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: true)) == ["↑↓ Move", "↩ Paste", "esc Close"], "footer: history")
-check(hints(HistoryLayout.footerHints(editing: false, empty: false, pasteTarget: false)) == ["↑↓ Move", "↩ Copy", "esc Close"], "footer: no paste target")
-check(hints(HistoryLayout.footerHints(editing: true, empty: false, pasteTarget: true)) == ["↩ Save", "⇧↩ New line", "esc Cancel"], "footer: editing")
-check(hints(HistoryLayout.footerHints(editing: false, empty: true, pasteTarget: true)) == ["esc Close"], "footer: empty")
+// Tabs (spec "Window"): History | Stats, Tab flips, a raise switches to what was asked.
+check(TabLogic.initial(args: ["--stats"]) == .stats && TabLogic.initial(args: []) == .history, "opens on History unless --stats")
+check(TabLogic.initial(args: ["--snapshot", "/tmp/a.png", "--stats"]) == .stats, "--stats anywhere in the args")
+check(TabLogic.afterTabKey(.history, editing: false) == .stats && TabLogic.afterTabKey(.stats, editing: false) == .history, "Tab flips")
+check(TabLogic.afterTabKey(.history, editing: true) == .history, "Tab does not flip under an edit")
+check(TabLogic.afterRaise(.history, asked: .stats, editing: false) == .stats && TabLogic.afterRaise(.stats, asked: .history, editing: false) == .history, "a raise switches to what was asked")
+check(TabLogic.afterRaise(.history, asked: .stats, editing: true) == .history, "a raise never switches under an edit")
+check(TabLogic.afterRaise(.stats, asked: .stats, editing: false) == .stats, "a raise on the shown tab stays")
+check(hints(HistoryLayout.footerHints(tab: .history, editing: false, empty: false, pasteTarget: true)) == ["↑↓ Move", "↩ Paste", "⇥ Stats", "esc Close"], "footer: history tab")
+check(hints(HistoryLayout.footerHints(tab: .history, editing: false, empty: false, pasteTarget: false)) == ["↑↓ Move", "↩ Copy", "⇥ Stats", "esc Close"], "footer: no paste target")
+check(hints(HistoryLayout.footerHints(tab: .history, editing: false, empty: true, pasteTarget: true)) == ["⇥ Stats", "esc Close"], "footer: empty history")
+check(hints(HistoryLayout.footerHints(tab: .history, editing: true, empty: false, pasteTarget: true)) == ["↩ Save", "⇧↩ New line", "esc Cancel"], "footer: editing")
+check(hints(HistoryLayout.footerHints(tab: .stats, editing: false, empty: false, pasteTarget: true)) == ["⇥ History", "esc Close"], "footer: stats tab")
+check(hints(HistoryLayout.footerHints(tab: .stats, editing: false, empty: true, pasteTarget: false)) == ["⇥ History", "esc Close"], "footer: stats tab, empty history")
+check(HistoryLayout.footerText(tab: .stats, count: 8, size: 20) == "Counts only, never your text" && HistoryLayout.footerText(tab: .history, count: 8, size: 20) == "8 of 20 kept", "footer right text per tab")
+check(HistoryLayout.footerText(tab: .history, count: 3, size: 0) == "History is off", "footer right text: history off")
 // Right pane actions: rebuilt for a new paste app, or to drop a Copied morph when another entry shows.
 check(HistoryLayout.rebuildActions(empty: true, pasteChanged: false, entryChanged: false, copiedShowing: false), "actions: built the first time")
 check(HistoryLayout.rebuildActions(empty: false, pasteChanged: true, entryChanged: false, copiedShowing: false), "actions: paste app changed")
@@ -384,6 +396,12 @@ check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--now", "2026-
       == .run(file: "/tmp/a.png", now: HistoryStore.date("2026-12-11T10:00:00+0100")), "snapshot: FILE and --now")
 check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--now", "bogus"], env: snapEnv) == .usage
       && HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--now"], env: snapEnv) == .usage, "snapshot: bad or missing --now")
+// A Stats snapshot never reads the real stats either (M19).
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--stats"], env: snapEnv) == .usage
+      && HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--stats"], env: snapEnv.merging(["XHISPER_STATS_FILE": ""]) { $1 }) == .usage,
+      "snapshot: --stats refused without XHISPER_STATS_FILE")
+check(HistoryLayout.snapshotRequest(["--snapshot", "/tmp/a.png", "--stats"], env: snapEnv.merging(["XHISPER_STATS_FILE": "/tmp/s.jsonl"]) { $1 })
+      == .run(file: "/tmp/a.png", now: nil), "snapshot: --stats with both fixtures")
 check(HistoryLayout.toastHold(.saved) == 1.8 && HistoryLayout.toastHold(.learned) == 3.5
       && HistoryLayout.toastHold(.failed) == 6 && HistoryLayout.toastHold(.unlearned) == 1.8, "toast holds")
 let hlText = "Kubernetes and kubernetes, Kubernetes-ready; notKubernetes Kubernetes2 Kubernetes."

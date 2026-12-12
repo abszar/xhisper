@@ -141,10 +141,13 @@ final class HistoryRootView: NSView {
     }
 }
 
-/// The 44 pt header: mark, title, close, and its bottom line. It is the
-/// window's drag area.
+/// The 44 pt header (spec "Window"): mark, 10, the History | Stats tabs,
+/// flexible space, on Stats the range control, 10, close; and its bottom
+/// line. Everything but the controls is the window's drag area.
 final class HeaderView: NSView {
     let close = CloseButton()
+    let tabs = SegmentedControl(titles: ["History", "Stats"])
+    let range = SegmentedControl(titles: StatsRange.allCases.map { $0.title })
     private let separator = HistoryStyle.line()
 
     init() {
@@ -152,18 +155,19 @@ final class HeaderView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         let mark = BarsView(heights: [5, 9, 14, 8, 11], barWidth: 2, gap: 1.5, radius: 1,
                             color: HistoryStyle.inkPrimary, boxHeight: 14)
-        let title = HistoryStyle.label("History", HistoryStyle.font(13, .semibold), HistoryStyle.inkPrimary)
-        title.translatesAutoresizingMaskIntoConstraints = false
-        title.lineBreakMode = .byTruncatingTail
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        for v in [mark, title, close, separator] as [NSView] { addSubview(v) }
+        tabs.setAccessibilityLabel("View")
+        range.setAccessibilityLabel("Range")
+        range.isHidden = true  // History is the default tab
+        for v in [mark, tabs, range, close, separator] as [NSView] { addSubview(v) }
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 44),
             mark.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             mark.centerYAnchor.constraint(equalTo: centerYAnchor),
-            title.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 7),
-            title.centerYAnchor.constraint(equalTo: centerYAnchor),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: close.leadingAnchor, constant: -8),
+            tabs.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 10),
+            tabs.centerYAnchor.constraint(equalTo: centerYAnchor),
+            range.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -10),
+            range.centerYAnchor.constraint(equalTo: centerYAnchor),
+            range.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor, constant: 10),
             close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             close.centerYAnchor.constraint(equalTo: centerYAnchor),
             close.widthAnchor.constraint(equalToConstant: 28),
@@ -179,10 +183,11 @@ final class HeaderView: NSView {
     // The first click drags, even when the panel is not key.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    // Everything but the close button belongs to the drag area.
+    // Everything but the two controls and the close button belongs to the drag area.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        return hit === close || hit.isDescendant(of: close) ? hit : self
+        let controls: [NSView] = [close, tabs, range]
+        return controls.contains { hit.isDescendant(of: $0) } ? hit : self
     }
 
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }

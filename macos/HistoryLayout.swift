@@ -260,11 +260,19 @@ enum HistoryLayout {
         return "Hold your dictation hotkey and speak. \(kept) will show up here."
     }
 
-    /// The footer's key hints on the History tab.
-    static func footerHints(editing: Bool, empty: Bool, pasteTarget: Bool) -> [(key: String, label: String)] {
+    /// The footer's key hints, per tab (spec "Footer"). An edit only exists
+    /// on the History tab.
+    static func footerHints(tab: WindowTab, editing: Bool, empty: Bool, pasteTarget: Bool) -> [(key: String, label: String)] {
+        if tab == .stats { return [("⇥", "History"), ("esc", "Close")] }
         if editing { return [("↩", "Save"), ("⇧↩", "New line"), ("esc", "Cancel")] }
-        if empty { return [("esc", "Close")] }
-        return [("↑↓", "Move"), ("↩", pasteTarget ? "Paste" : "Copy"), ("esc", "Close")]
+        if empty { return [("⇥", "Stats"), ("esc", "Close")] }
+        return [("↑↓", "Move"), ("↩", pasteTarget ? "Paste" : "Copy"), ("⇥", "Stats"), ("esc", "Close")]
+    }
+
+    /// The footer's right text: what History keeps, or on Stats the promise
+    /// that only counts are recorded.
+    static func footerText(tab: WindowTab, count: Int, size: Int) -> String {
+        tab == .stats ? "Counts only, never your text" : keptLabel(count: count, size: size)
     }
 
     /// Whether the right pane rebuilds its action buttons: the first time, for
@@ -284,13 +292,16 @@ enum HistoryLayout {
 
     /// nil when no snapshot is asked for. `.usage` when FILE is missing, the
     /// stamp is missing or unreadable, or XHISPER_HISTORY_FILE is unset: the
-    /// snapshot must never draw the user's real dictations into a PNG.
+    /// snapshot must never draw the user's real dictations into a PNG. With
+    /// `--stats`, XHISPER_STATS_FILE must be set too, for the same reason.
     static func snapshotRequest(_ args: [String], env: [String: String]) -> SnapshotRequest? {
         guard let at = args.firstIndex(of: "--snapshot") else { return nil }
         func value(after i: Int) -> String? {
             i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
         }
-        guard let file = value(after: at), !(env["XHISPER_HISTORY_FILE"] ?? "").isEmpty else { return .usage }
+        func set(_ key: String) -> Bool { !(env[key] ?? "").isEmpty }
+        guard let file = value(after: at), set("XHISPER_HISTORY_FILE") else { return .usage }
+        if TabLogic.initial(args: args) == .stats && !set("XHISPER_STATS_FILE") { return .usage }
         guard let n = args.firstIndex(of: "--now") else { return .run(file: file, now: nil) }
         guard let stamp = value(after: n), let date = HistoryStore.date(stamp) else { return .usage }
         return .run(file: file, now: date)
@@ -349,6 +360,30 @@ enum HistoryLayout {
             r.origin.y = start.maxY - r.height
         }
         return r
+    }
+}
+
+/// The window's two tabs (spec "Window"): History | Stats.
+enum WindowTab: String { case history, stats }
+
+/// Which tab shows: on open, on Tab, on a raise. Never switched under an
+/// open edit (the editor's text would vanish behind the other tab).
+enum TabLogic {
+    /// `Xhisper history --stats` (and its snapshot) open on Stats; anything else on History.
+    static func initial(args: [String]) -> WindowTab {
+        args.contains("--stats") ? .stats : .history
+    }
+
+    /// Tab and ⇧Tab flip between the two, not while editing.
+    static func afterTabKey(_ tab: WindowTab, editing: Bool) -> WindowTab {
+        if editing { return tab }
+        return tab == .history ? .stats : .history
+    }
+
+    /// A second launch asks for a tab (SIGUSR1 History, SIGUSR2 Stats): the
+    /// window switches to it, unless an edit is open.
+    static func afterRaise(_ tab: WindowTab, asked: WindowTab, editing: Bool) -> WindowTab {
+        editing ? tab : asked
     }
 }
 
