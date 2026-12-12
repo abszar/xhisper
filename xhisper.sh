@@ -539,25 +539,33 @@ paste() {
 }
 
 # Where a finished dictation goes: "clipboard" only when the focus probe says
-# no text field has the focus (macOS for now, clipboard-when-no-field on, not
+# no text field has the focus (macOS and Linux, clipboard-when-no-field on, not
 # a terminal). Any other answer, or none, pastes as before.
 paste_destination() {
-  if [ "$1" = "Darwin" ] && [ "$2" = "true" ] && [ "$3" != "1" ] && [ "$4" = "nofield" ]; then
+  if { [ "$1" = "Darwin" ] || [ "$1" = "Linux" ]; } && [ "$2" = "true" ] && [ "$3" != "1" ] && [ "$4" = "nofield" ]; then
     printf 'clipboard'
   else
     printf 'paste'
   fi
 }
 
-# Ask Xhisper what has the focus, only when the answer can change something.
-# It caps itself at 0.3 s (no `timeout` on macOS). Never the field's text.
+# Ask what has the focus, only when the answer can change something. macOS:
+# Xhisper focus, which caps itself at 0.3 s (no `timeout` there). Linux:
+# xhisper-learn focus (AT-SPI), capped here at 0.5 s; a timeout is an empty
+# answer, which pastes. Never the field's text.
 probe_focus() {
   FOCUS="" FOCUS_ROLE="" FOCUS_APP=""
   [ "$(paste_destination "$OS" "$clipboard_when_no_field" "$IS_TERMINAL" nofield)" = "clipboard" ] || return 0
-  [ -x "$XHISPER_APP" ] || return 0
-  local started
+  local started answer
   started=$(now_seconds)
-  read -r FOCUS FOCUS_ROLE FOCUS_APP <<< "$("$XHISPER_APP" focus 2>/dev/null)"
+  if [ "$OS" = "Darwin" ]; then
+    [ -x "$XHISPER_APP" ] || return 0
+    answer=$("$XHISPER_APP" focus 2>/dev/null)
+  else
+    command -v "$XHISPER_LEARN" > /dev/null || return 0
+    answer=$(timeout 0.5 "$XHISPER_LEARN" focus < /dev/null 2>/dev/null)
+  fi
+  read -r FOCUS FOCUS_ROLE FOCUS_APP <<< "$answer"
   log_line "Focus: ${FOCUS:-unknown} (${FOCUS_ROLE:--}, ${FOCUS_APP:--}), $(elapsed_since "$started")s"
 }
 
@@ -710,6 +718,7 @@ show_status() {
       done)         notify-send -a xhisper "xhisper" "Done" -t 1000 ;;
       silent)       notify-send -a xhisper "xhisper" "No sound detected" -t 2000 ;;
       cancelled)    notify-send -a xhisper "xhisper" "Cancelled" -t 1200 ;;
+      copied)       notify-send -a xhisper "xhisper" "Copied. Paste it anywhere" -t 3000 ;;
       error)        notify-send -a xhisper "xhisper" "Something went wrong — run 'xhisper --log'" -t 4000 ;;
     esac
   fi

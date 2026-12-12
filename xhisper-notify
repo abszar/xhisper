@@ -60,6 +60,8 @@ LEARNED_PAD_LEFT = 14
 LEARNED_GAP = 8       # check to text
 LEARNED_CHIP_GAP = 14
 LEARNED_MIN_WIDTH = 200
+COPIED_GAP = 8        # Copied: check to text
+COPIED_CHIP_GAP = 12  # Copied: text to chip
 CHECK_SIZE = 12
 SHADOW_MARGIN = 30    # room around the pill for its two shadows
 BOTTOM_GAP = 55       # above the bottom of the work area (dock, panel)
@@ -87,23 +89,24 @@ STATE_LABELS = {
     "error": "Failed",
     "cancelled": "Cancelled",
     "learned": "Learned",  # usually overridden with --label "Learned: WORD"
+    "copied": "Copied. Paste it anywhere",  # clipboard fallback: no text field had the focus
 }
 
 # Fresh pills that carry the History chip (one updated in place keeps the chip
 # it had while recording). On "recording" a click also cancels the dictation
 # (via XHISPER_HISTORYFLAG, polled by xhisper.sh).
-HISTORY_STATES = ("recording", "silent", "error", "cancelled")
+HISTORY_STATES = ("recording", "silent", "error", "cancelled", "copied")
 # States that update the pill already on screen instead of replacing it: one
 # pill per dictation (user, 2026-10-14: "too many pop-ups"; a pill that shrank
 # into a second look was not liked either). The recording pill keeps its size,
 # place and History chip; its text and bars change. done just lets it go, no
 # Done pill. learned still replaces it, and silent/error/cancelled do when no
 # dictation pill is there to take them (the pill answers in ACK_FILE).
-IN_PLACE_STATES = ("transcribing", "editing", "done", "silent", "error", "cancelled")
-ACKED_STATES = ("silent", "error", "cancelled")
+IN_PLACE_STATES = ("transcribing", "editing", "done", "silent", "error", "cancelled", "copied")
+ACKED_STATES = ("silent", "error", "cancelled", "copied")
 # Pills that a later stage of their own dictation may update, and into what.
 UPDATABLE_STATES = ("recording", "transcribing", "editing")
-FOLLOW_STATES = ("transcribing", "editing", "done", "silent", "error", "cancelled")
+FOLLOW_STATES = ("transcribing", "editing", "done", "silent", "error", "cancelled", "copied")
 WAVE_STATES = ("transcribing", "editing")
 
 # Motion (design B2), seconds and pixels.
@@ -220,7 +223,7 @@ class Tween:
 
 
 def bar_alpha(state):
-    return {"transcribing": 0.55, "editing": 0.55, "silent": 0.35, "cancelled": 0.30}.get(state, 1.0)
+    return {"transcribing": 0.55, "editing": 0.55, "silent": 0.35, "cancelled": 0.30, "copied": 0.0}.get(state, 1.0)
 
 
 def label_alpha(state):
@@ -230,12 +233,12 @@ def label_alpha(state):
 def transition_seconds(state):
     """How long the bars take to reach a state: (heights, opacity and colour)."""
     return {"transcribing": (0.4, 0.24), "editing": (0.4, 0.24), "error": (0.24, 0.2),
-            "silent": (0.24, 0.24), "cancelled": (0.16, 0.16)}.get(state, (0, 0))
+            "silent": (0.24, 0.24), "cancelled": (0.16, 0.16), "copied": (0.18, 0.18)}.get(state, (0, 0))
 
 
 def default_hold_ms(state):
     """The design's holds, used when the caller passes no --timeout."""
-    return {"silent": 2400, "error": 2400, "cancelled": 900, "learned": 3000}.get(state)
+    return {"silent": 2400, "error": 2400, "cancelled": 900, "learned": 3000, "copied": 3000}.get(state)
 
 
 def close_delay(state, timeout_ms):
@@ -280,6 +283,23 @@ def split_notice(label):
     if not sep:
         return label, []
     return prefix, [w for w in rest.split(", ") if w]
+
+
+def shows_message(state):
+    """Copied (clipboard fallback): a check and a message in place of the bars
+    and the label."""
+    return state == "copied"
+
+
+def copied_text_x(check):
+    """The message text: after the check (8 px gap), at the 16 px padding."""
+    return PAD_LEFT + (check + COPIED_GAP if check > 0 else 0)
+
+
+def copied_text_width(pill_width, chip, check):
+    """The text slot ends 12 before the chip, 16 before the pill's end without one."""
+    end = chip[0] - COPIED_CHIP_GAP if chip else pill_width - PAD_LEFT
+    return end - copied_text_x(check)
 
 
 def chip_rect(pill_width, chip_width):
@@ -794,7 +814,11 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         # pill (undo a correction that taught the wrong word).
         self.chip_label = "Unlearn" if self.learned else "History"
         self.show_chip = bool(self.unlearn) if self.learned else (state in HISTORY_STATES and has_history())
-        self.label = (label or STATE_LABELS.get(state, state), state in WAVE_STATES, label_alpha(state))
+        # Copied draws its message instead of the label: the label slot is empty.
+        message = shows_message(state)
+        self.label = ("" if message else label or STATE_LABELS.get(state, state), state in WAVE_STATES,
+                      label_alpha(state))
+        self.message = Tween(1.0 if message else 0.0)
         self.old_label = None
         self.label_start = -1.0
         self.wav_path = os.environ.get("XHISPER_RECORDING") or os.path.join(RUNTIME_DIR, "xhisper.wav")
@@ -963,7 +987,7 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         """No sound / Failed / Learned wait for the pointer to leave. A dictation
         pill goes at once (the user's attention is on the pasted text), and so
         does Cancelled: a quiet acknowledgement of Escape."""
-        return self.state in ("silent", "error", "learned") and not self.unlearned
+        return self.state in ("silent", "error", "learned", "copied") and not self.unlearned
 
     def update_state(self, next_state, timeout_ms=0):
         """A later stage of the same dictation, applied to this pill where it
@@ -990,8 +1014,15 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         self.palette_mix = self.palette_mix.retarget(1.0 if self.colors_on and uses_palette(next_state) else 0.0,
                                                      t, alpha)
         self.state = next_state
-        self.set_label((STATE_LABELS.get(next_state, next_state), next_state in WAVE_STATES,
+        message = shows_message(next_state)
+        self.set_label(("" if message else STATE_LABELS.get(next_state, next_state), next_state in WAVE_STATES,
                         label_alpha(next_state)), t)
+        if message:
+            # Copied: the check and message fade in as the old word fades out;
+            # the pocket sinks with its icon (the text did not land in that app).
+            self.message = self.message.retarget(1.0, t, LABEL_SECONDS)
+            if self.icon_on:
+                self.pocket = Tween(0) if self.reduce else self.pocket.retarget(0, t, POCKET_SINK_SECONDS, CURVE_IN)
         delay = close_delay(next_state, timeout_ms)
         if delay is not None:
             self.schedule_close(delay)
@@ -1406,6 +1437,7 @@ class WavePill(Gtk.Window if HAS_GTK else object):
         else:
             self.draw_bars(cr, t, cy)
             self.draw_labels(cr, t, cy)
+            self.draw_message(cr, t, cy)
 
         if self.show_chip:
             x, y, cw, ch = self.chip
@@ -1495,21 +1527,45 @@ class WavePill(Gtk.Window if HAS_GTK else object):
                                alpha * fade * dot_alpha(k, t - self.start_time))
             PangoCairo.show_layout(cr, layout)
 
+    @staticmethod
+    def draw_check(cr, x, cy, alpha=1.0):
+        """The check, success green, 12 px."""
+        s = CHECK_SIZE
+        top = cy - s / 2
+        cr.move_to(x + s * 0.12, top + s * 0.55)
+        cr.line_to(x + s * 0.40, top + s * 0.82)
+        cr.line_to(x + s * 0.90, top + s * 0.20)
+        cr.set_source_rgba(SUCCESS[0], SUCCESS[1], SUCCESS[2], alpha)
+        cr.set_line_width(2)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+
+    def draw_message(self, cr, t, cy):
+        """Copied: the check at the 16 px padding and the message 8 after it,
+        in a slot that ends 12 before the chip (ellipsis when longer), fading
+        in with the label's 4 px lift."""
+        fade = self.message.value(t)
+        if fade <= 0:
+            return
+        dy = 0 if self.reduce else LABEL_LIFT * (1 - fade)
+        self.draw_check(cr, PAD_LEFT, cy + dy, fade)
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(self.label_font)
+        layout.set_text(STATE_LABELS["copied"], -1)
+        slot = copied_text_width(self.pill_width, self.chip if self.show_chip else None, CHECK_SIZE)
+        layout.set_width(int(slot * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        logical = layout.get_pixel_extents()[1]
+        cr.move_to(copied_text_x(CHECK_SIZE), cy - logical.height / 2 + dy)
+        cr.set_source_rgba(LABEL_INK[0], LABEL_INK[1], LABEL_INK[2], label_alpha("copied") * fade)
+        PangoCairo.show_layout(cr, layout)
+
     def draw_notice(self, cr, cy):
         x = LEARNED_PAD_LEFT
         if not self.unlearned:
-            # The check, success green, 12 px.
-            s = CHECK_SIZE
-            top = cy - s / 2
-            cr.move_to(x + s * 0.12, top + s * 0.55)
-            cr.line_to(x + s * 0.40, top + s * 0.82)
-            cr.line_to(x + s * 0.90, top + s * 0.20)
-            cr.set_source_rgb(*SUCCESS)
-            cr.set_line_width(2)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.set_line_join(cairo.LINE_JOIN_ROUND)
-            cr.stroke()
-            x += s + LEARNED_GAP
+            self.draw_check(cr, x, cy)
+            x += CHECK_SIZE + LEARNED_GAP
         layout = PangoCairo.create_layout(cr)
         layout.set_font_description(self.notice_font)
         layout.set_markup(self.notice_markup(), -1)

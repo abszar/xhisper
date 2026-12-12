@@ -327,6 +327,108 @@ class FakeAtspi:
             return type("Link", (), {"get_object": lambda self, i: child})() if child else None
 
 
+def facts(role="", read="element", app="org.example.App", editable=False, children=0, atspi=True):
+    return {"atspi": atspi, "read": read, "app": app, "role": role, "editable": editable, "children": children}
+
+
+class FocusRules(unittest.TestCase):
+    """xhisper-learn focus (clipboard fallback): field / nofield / unknown.
+    Mirrors macos/tests/main.swift "FocusLogic"; every doubt is unknown."""
+
+    def verdict(self, **kw):
+        return learn.focus_verdict(facts(**kw))
+
+    def test_field(self):
+        for role in ("entry", "text", "password text", "paragraph", "section", "document web", "combo box"):
+            self.assertEqual(self.verdict(role=role, editable=True), "field", role)
+        self.assertEqual(self.verdict(role="terminal"), "field")
+
+    def test_inert_controls(self):
+        for role in ("push button", "toggle button", "check box", "radio button", "combo box", "slider",
+                     "link", "image", "icon", "list", "list item", "tree", "tree table", "tree item", "table",
+                     "table row", "page tab", "page tab list", "tool bar", "menu", "menu item", "menu bar"):
+            self.assertEqual(self.verdict(role=role), "nofield", role)
+
+    def test_containers_and_custom_apps_paste(self):
+        for role in ("frame", "window", "panel", "filler", "scroll pane", "canvas", "drawing area",
+                     "table cell", "label", "static", "unknown", "application", "layered pane", ""):
+            self.assertEqual(self.verdict(role=role), "unknown", role)
+
+    def test_web_page(self):
+        self.assertEqual(self.verdict(role="document web", children=4), "nofield")
+        self.assertEqual(self.verdict(role="document web"), "unknown")  # an empty tree proves nothing
+        self.assertEqual(self.verdict(role="document frame", children=2), "nofield")
+
+    def test_file_manager(self):
+        for role in ("scroll pane", "filler", "table cell", ""):
+            self.assertEqual(self.verdict(role=role, app="org.gnome.Nautilus"), "nofield", role)
+        self.assertEqual(self.verdict(read="none", app="org.gnome.Nautilus"), "nofield")
+        self.assertEqual(self.verdict(role="text", editable=True, app="org.gnome.Nautilus"), "field")  # rename
+
+    def test_doubt(self):
+        self.assertEqual(self.verdict(atspi=False, role="push button"), "unknown")
+        self.assertEqual(self.verdict(read="failed", role="push button"), "unknown")
+        self.assertEqual(self.verdict(read="failed", app="org.gnome.Nautilus"), "unknown")
+        self.assertEqual(self.verdict(read="noapp", app=""), "unknown")  # Electron / Chrome without a tree
+        self.assertEqual(self.verdict(read="none"), "unknown")  # a window, nothing focused in its tree
+        self.assertEqual(self.verdict(read="none", role="push button"), "unknown")
+
+    def test_no_window(self):
+        self.assertEqual(self.verdict(read="nowindow", app=""), "nofield")
+
+    def test_line(self):
+        self.assertEqual(learn.focus_line("nofield", "push button", "org.gnome.Nautilus"),
+                         "nofield push_button org.gnome.Nautilus")
+        self.assertEqual(learn.focus_line("unknown", "", ""), "unknown - -")
+
+    def test_active_window(self):
+        parse = learn.parse_active_window
+        self.assertEqual(parse("_NET_ACTIVE_WINDOW: window id # 0x2a00007\n"), 0x2a00007)
+        self.assertEqual(parse("_NET_ACTIVE_WINDOW: window id # 0x0\n"), 0)
+        self.assertIsNone(parse("_NET_ACTIVE_WINDOW:  not found.\n"))
+        self.assertEqual(parse("_NET_ACTIVE_WINDOW = 0\n"), 0)
+        self.assertIsNone(parse(""))
+        self.assertEqual(learn.parse_cardinal("_NET_WM_PID = 4242\n"), 4242)
+        self.assertIsNone(learn.parse_cardinal("_NET_WM_PID:  not found.\n"))
+
+
+class FocusAtspi(FakeAtspi):
+    class StateType:
+        ACTIVE, FOCUSED, EDITABLE = "ACTIVE", "FOCUSED", "EDITABLE"
+
+
+class FocusSearch(unittest.TestCase):
+    """find_focus(): the focused node of the app's active window."""
+
+    def desktop(self, *apps):
+        root = FakeNode("", kids=apps)
+        FocusAtspi.get_desktop = staticmethod(lambda i: root)
+        return FocusAtspi
+
+    def app(self, *windows, name="org.example.App"):
+        node = FakeNode("", role="application", kids=windows)
+        node.get_name = lambda: name
+        return node
+
+    def test_field_over_stale_document(self):
+        field = FakeNode("", role="entry", states=("FOCUSED", "EDITABLE"))
+        stale = FakeNode("", role="document web", states=("FOCUSED",), kids=[FakeNode("")])
+        win = FakeNode("", role="frame", states=("ACTIVE",), kids=[stale, field])
+        read, app, node = learn.find_focus(self.desktop(self.app(win)), 42)
+        self.assertEqual((read, app, node), ("element", "org.example.App", field))
+
+    def test_document(self):
+        page = FakeNode("", role="document web", states=("FOCUSED",), kids=[FakeNode("")])
+        win = FakeNode("", role="frame", states=("ACTIVE",), kids=[page])
+        self.assertEqual(learn.find_focus(self.desktop(self.app(win)), 42)[2], page)
+
+    def test_none_and_noapp(self):
+        win = FakeNode("", role="frame", states=("ACTIVE",), kids=[FakeNode("")])
+        self.assertEqual(learn.find_focus(self.desktop(self.app(win)), 42)[:2], ("none", "org.example.App"))
+        self.assertEqual(learn.find_focus(self.desktop(self.app(win)), 7)[:2], ("noapp", ""))
+        inactive = FakeNode("", role="frame", kids=[FakeNode("", states=("FOCUSED",))])
+        self.assertEqual(learn.find_focus(self.desktop(self.app(inactive)), 42)[:2], ("noapp", ""))
+
 class AtspiCaretState(unittest.TestCase):
     """The character before the caret through AT-SPI, browser rich editors
     included (runs on any OS: the tree is faked, open_reader is patched)."""

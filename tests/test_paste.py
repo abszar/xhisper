@@ -1,4 +1,4 @@
-"""Tests for the clipboard fallback in xhisper.sh (macOS for now): where a
+"""Tests for the clipboard fallback in xhisper.sh (macOS and Linux): where a
 finished dictation goes (paste_destination), the focus probe (probe_focus)
 and the no-field branch (leave_in_clipboard).
 
@@ -54,7 +54,14 @@ class PasteDestination(unittest.TestCase):
             self.assertEqual(dest("Darwin", enabled, "0", "nofield"), "paste", enabled)
 
     def test_linux(self):
-        self.assertEqual(dest("Linux", "true", "0", "nofield"), "paste")
+        self.assertEqual(dest("Linux", "true", "0", "nofield"), "clipboard")
+        for focus in ("field", "unknown", ""):
+            self.assertEqual(dest("Linux", "true", "0", focus), "paste", focus)
+        self.assertEqual(dest("Linux", "true", "1", "nofield"), "paste")
+        self.assertEqual(dest("Linux", "false", "0", "nofield"), "paste")
+
+    def test_other_systems(self):
+        self.assertEqual(dest("FreeBSD", "true", "0", "nofield"), "paste")
 
 
 class Dir(unittest.TestCase):
@@ -99,7 +106,7 @@ class ProbeFocus(Dir):
         self.assertRegex(log[0], r"^Focus: unknown \(-, -\), \d+\.\d+s$")
 
     def test_not_run_when_it_cannot_matter(self):
-        for pre in ("IS_TERMINAL=1", "clipboard_when_no_field=false", "OS=Linux"):
+        for pre in ("IS_TERMINAL=1", "clipboard_when_no_field=false", "OS=FreeBSD"):
             self.assertEqual(self.probe("nofield AXList com.apple.finder", pre=pre), "||", pre)
             self.assertFalse(os.path.exists(self.p("ran")), pre)
             self.assertFalse(os.path.exists(self.p("log")), pre)
@@ -111,6 +118,41 @@ class ProbeFocus(Dir):
     def test_stale_answer_cleared(self):
         self.assertEqual(self.probe("nofield AXList com.apple.finder",
                                     pre="FOCUS=nofield FOCUS_ROLE=AXList FOCUS_APP=x IS_TERMINAL=1"), "||")
+
+
+class ProbeFocusLinux(Dir):
+    """Linux: xhisper-learn focus, capped at 0.5 s by the shell."""
+
+    def probe(self, script, learn=None):
+        fake(self.p("learn"), script)
+        body = ('OS=Linux clipboard_when_no_field=true IS_TERMINAL=0 LOGFILE="$S/log" '
+                'XHISPER_LEARN="${LEARN:-$S/learn}" XHISPER_APP=/nonexistent\n'
+                'probe_focus\nprintf \'%s|%s|%s\' "$FOCUS" "$FOCUS_ROLE" "$FOCUS_APP"')
+        env = {"S": self.S}
+        if learn:
+            env["LEARN"] = learn
+        r = run(PROBE, body, env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def log(self):
+        with open(self.p("log"), encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_answer(self):
+        out = self.probe('[ "$1" = focus ] && echo "nofield push_button org.gnome.Nautilus"')
+        self.assertEqual(out, "nofield|push_button|org.gnome.Nautilus")
+        self.assertRegex(self.log()[0], r"^Focus: nofield \(push_button, org\.gnome\.Nautilus\), \d+\.\d+s$")
+
+    def test_slow_probe_is_unknown(self):
+        self.assertEqual(self.probe("sleep 3; echo nofield x y"), "||")
+        line = self.log()[0]
+        self.assertTrue(line.startswith("Focus: unknown (-, -), "), line)
+        self.assertLess(float(line.rsplit(" ", 1)[1].rstrip("s")), 1.5)
+
+    def test_missing_learn(self):
+        self.assertEqual(self.probe("echo nofield x y", learn="/nonexistent/xhisper-learn"), "||")
+        self.assertFalse(os.path.exists(self.p("log")))
 
 
 T = 'Hello there.\n- second "line"'

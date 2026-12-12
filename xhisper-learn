@@ -23,6 +23,10 @@ Whisper as spelling hints and to the auto-edit model as vocabulary.
   xhisper-learn editable [PID]  Linux: exit 0 when the focused element of PID's
                                 active window (default: the X11 active window's
                                 app) takes typing; used by History's Paste
+  xhisper-learn focus           Linux: "VERDICT ROLE APP" for the X11 active
+                                window's focus: field, nofield (positively no
+                                text field) or unknown (every doubt); used by
+                                the clipboard fallback
 
 A word is learned only when it *replaces* dictated words (typing more text is
 not a correction) and is not an ordinary English word. Lowercase words must
@@ -755,6 +759,190 @@ def editable(pid=None):
         return False
 
 
+# ----- Focus probe (clipboard fallback) -------------------------------------
+# Mirrors macos/FocusLogic.swift: `nofield` only when the focus is positively
+# known to take no text; a failed read, an app without an accessible tree
+# (Chrome or Electron with accessibility off) or a container is `unknown`,
+# which pastes as before.
+
+# Roles that only have the focus when a real non-text control does (an
+# editable combo box is caught by EDITABLE first). "table cell" is not here:
+# a spreadsheet cell takes a paste.
+FOCUS_INERT_ROLES = frozenset((
+    "push button", "toggle button", "check box", "radio button", "combo box", "slider", "scroll bar",
+    "spin button", "link", "image", "icon", "list", "list box", "list item", "tree", "tree table",
+    "tree item", "table", "table row", "page tab", "page tab list", "tool bar", "menu", "menu bar",
+    "menu item", "check menu item", "radio menu item", "color chooser", "separator",
+))
+# File managers draw everything with GTK: whatever has the focus there,
+# AT-SPI sees it (the Mac's Finder rule).
+FOCUS_NATIVE_APPS = frozenset(("org.gnome.Nautilus", "nautilus", "nemo", "caja", "thunar", "Thunar"))
+FOCUS_CALL_SECONDS = 0.3  # each xprop / xdotool call; xhisper.sh caps the whole probe at 0.5 s
+
+
+def focus_verdict(f):
+    """field / nofield / unknown from the facts find_focus and focus_facts
+    gathered: atspi (AT-SPI usable), read (element, none = the app's active
+    window has no focused node, noapp = no accessible tree for the app,
+    failed, nowindow = X11 says no window is active), app (the element's own
+    app, AT-SPI name), role, editable, children. First match wins."""
+    read = f.get("read")
+    if not f.get("atspi", True) or read in ("failed", "noapp", None):
+        return "unknown"
+    if read == "nowindow":
+        return "nofield"
+    role = f.get("role") or ""
+    if read == "element" and (role in TYPING_ROLES or f.get("editable")):
+        return "field"
+    if f.get("app") in FOCUS_NATIVE_APPS:
+        return "nofield"
+    if read != "element":
+        return "unknown"
+    if role in DOCUMENT_ROLES:
+        return "nofield" if f.get("children", 0) > 0 else "unknown"
+    if role in FOCUS_INERT_ROLES:
+        return "nofield"
+    return "unknown"
+
+
+def focus_line(verdict, role, app):
+    """`VERDICT ROLE APP`: always three words, "-" for none. Never any text."""
+    word = lambda s: "_".join(s.split()) if s and s.strip() else "-"
+    return "%s %s %s" % (verdict, word(role), word(app))
+
+
+def parse_active_window(out):
+    """`xprop -root _NET_ACTIVE_WINDOW` -> the window id, 0 for none, None
+    when unreadable."""
+    m = re.search(r"(?:window id #|=)\s*(0x[0-9a-fA-F]+|\d+)\s*$", out.strip())
+    return int(m.group(1), 0) if m else None
+
+
+def parse_cardinal(out):
+    m = re.search(r"=\s*(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def x_call(argv):
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=FOCUS_CALL_SECONDS)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def active_window_or_none():
+    """("pid", PID) for the X11 active window, ("nowindow", None) when X
+    positively says no client has the keys, ("failed", None) otherwise."""
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):
+        return ("failed", None)
+    wid = parse_active_window(x_call(["xprop", "-root", "-notype", "_NET_ACTIVE_WINDOW"]))
+    if wid is None:
+        return ("failed", None)
+    if wid == 0:
+        # No active window (the desktop, an empty workspace). The keys may
+        # still sit in a client that is not "active": only a focus window
+        # without WM_CLASS (the window manager's own) counts as nothing.
+        focus = x_call(["xdotool", "getwindowfocus"]).strip()
+        if not focus.isdigit():
+            return ("failed", None)
+        klass = x_call(["xprop", "-id", focus, "WM_CLASS"])
+        return ("nowindow", None) if "=" not in klass else ("failed", None)
+    pid = parse_cardinal(x_call(["xprop", "-id", hex(wid), "-notype", "_NET_WM_PID"]))
+    return ("pid", pid) if pid else ("failed", None)
+
+
+def focused_nodes(Atspi, win):
+    """The FOCUSED nodes under a window. One Collection query where the app
+    has it (Chrome, GTK 3: ~5 ms where walking Chrome's tree takes a second),
+    else a walk of at most 20000 nodes (GTK 4 has no Collection)."""
+    try:
+        collection = win.get_collection_iface()
+    except Exception:
+        collection = None
+    if collection is not None:
+        states = Atspi.StateSet.new([Atspi.StateType.FOCUSED])
+        rule = Atspi.MatchRule.new(states, Atspi.CollectionMatchType.ALL, {}, Atspi.CollectionMatchType.ALL,
+                                   [], Atspi.CollectionMatchType.ALL, [], Atspi.CollectionMatchType.ALL, False)
+        return [n for n in collection.get_matches(rule, Atspi.CollectionSortOrder.CANONICAL, 0, True) if n]
+    found, stack, seen = [], [win], 0
+    while stack and seen < 20000:
+        node = stack.pop()
+        seen += 1
+        if node is None:
+            continue
+        if node.get_state_set().contains(Atspi.StateType.FOCUSED):
+            found.append(node)
+        stack.extend(node.get_child_at_index(k) for k in range(node.get_child_count()))
+    return found
+
+
+def find_focus(Atspi, pid):
+    """(read, app, node) for the app with that pid: the focused node of its
+    active window. A focused page document only counts when nothing else in
+    the window has the focus (Chrome leaves FOCUSED on stale documents)."""
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        try:
+            if app is None or app.get_process_id() != pid:
+                continue
+        except Exception:
+            continue  # an app that went away while we looked
+        name = app.get_name() or ""
+        active, document = False, None
+        for j in range(app.get_child_count()):
+            win = app.get_child_at_index(j)
+            if win is None or not win.get_state_set().contains(Atspi.StateType.ACTIVE):
+                continue
+            active = True
+            for node in focused_nodes(Atspi, win):
+                if node.get_role_name() not in DOCUMENT_ROLES:
+                    return ("element", name, node)
+                document = document or node
+        if document is not None:
+            return ("element", name, document)
+        if active:
+            return ("none", name, None)
+    return ("noapp", "", None)
+
+
+def focus_facts():
+    facts = {"atspi": True, "read": "failed", "app": "", "role": "", "editable": False, "children": 0}
+    kind, pid = active_window_or_none()
+    if kind != "pid":
+        facts["read"] = kind
+        return facts
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except (ImportError, ValueError):
+        facts["atspi"] = False
+        return facts
+    try:
+        Atspi.set_timeout(250, 1000)  # each D-Bus call; a stuck app is doubt
+    except Exception:
+        pass
+    try:
+        read, app, node = find_focus(Atspi, pid)
+        facts.update(read=read, app=app)
+        if node is not None:
+            facts["role"] = node.get_role_name() or ""
+            facts["editable"] = node.get_state_set().contains(Atspi.StateType.EDITABLE)
+            if facts["role"] in DOCUMENT_ROLES:
+                facts["children"] = node.get_child_count()
+    except Exception:
+        # Any AT-SPI error is doubt, never a "no": and the app stays empty.
+        facts.update(read="failed", app="", role="")
+    return facts
+
+
+def focus():
+    f = focus_facts()
+    return focus_line(focus_verdict(f), f["role"], f["app"])
+
+
 def needs_space(before, text):
     return (bool(before) and bool(text) and not before.isspace() and before not in NO_SPACE_AFTER
             and not text[0].isspace() and text[0] not in NO_SPACE_BEFORE)
@@ -878,6 +1066,8 @@ def main():
         except ValueError:
             pid = None
         return 0 if editable(pid) else 1
+    elif cmd == "focus":
+        print(focus())
     elif cmd == "spacing":
         # stdin: caret state (from `before`), NUL, 1 if terminal, NUL, app id, NUL, the dictation.
         parts = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0", 3)

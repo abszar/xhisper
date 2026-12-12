@@ -215,5 +215,39 @@ class Palette(unittest.TestCase):
         self.assertEqual(bar((0, 0, 0), (100, 200, 50), 0.5, 1, 0), (50, 100, 25))
 
 
+class CopiedPill(unittest.TestCase):
+    """Pill state copied (clipboard fallback): macos/tests/main.swift, "Pill state copied"."""
+
+    def test_in_place(self):
+        for frm in ("recording", "transcribing", "editing"):
+            self.assertTrue(notify.accepts(frm, "copied"))
+        self.assertFalse(notify.accepts("copied", "done"))
+        self.assertFalse(notify.accepts("learned", "copied"))
+        self.assertFalse(notify.accepts("silent", "copied"))
+        self.assertIn("copied", notify.ACKED_STATES)
+        self.assertIn("copied", notify.IN_PLACE_STATES)
+        self.assertIn("copied", notify.HISTORY_STATES)
+
+    def test_timing(self):
+        self.assertEqual(notify.close_delay("copied", 0), 3)
+        self.assertEqual(notify.close_delay("copied", 3320), 3)
+        self.assertEqual(notify.bar_alpha("copied"), 0)
+        self.assertEqual(notify.transition_seconds("copied"), (0.18, 0.18))
+
+    def test_message(self):
+        self.assertTrue(notify.shows_message("copied"))
+        self.assertFalse(notify.shows_message("recording") or notify.shows_message("learned"))
+        self.assertEqual(notify.STATE_LABELS["copied"], "Copied. Paste it anywhere")
+        self.assertEqual(notify.copied_text_x(12), 36)
+        self.assertEqual(notify.copied_text_x(0), 16)
+        chip = notify.chip_rect(310, 60)  # x 243, as the Swift vector's pillChip
+        self.assertEqual(notify.copied_text_width(310, chip, 12), 195)
+        self.assertEqual(notify.copied_text_width(310, None, 12), 258)
+
+    def test_no_pocket(self):
+        self.assertFalse(notify.pocket_shows("copied"))
+        self.assertFalse(notify.uses_palette("copied"))
+
+
 if __name__ == "__main__":
     unittest.main()
