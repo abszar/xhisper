@@ -44,7 +44,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 | Personal dictionary (Whisper hints + auto-edit vocabulary) | ✅ | ✅ (shared code) |
 | `language : en` recheck: accented English that Whisper turned into French is redone in English, real French kept | ⏳ shared code, untested on a real dictation here | ✅ real voice: "Bonjour, comment ça va ?" kept French, English with French words in it kept English (2026-10-22); synthetic accented English redone in English; a real accented-English drift not caught yet ⏳ |
 | `--toggle` mode, Escape to cancel, sound cues | ✅ | ✅ (toggle and Escape verified in TextEdit; the agent swallows Escape) |
-| Alt → Ctrl toggle hotkey | ✅ X11 (`xhisper-hotkey`) | ✅ Xhisper.app hotkey LaunchAgent |
+| Alt → Ctrl toggle hotkey | ✅ X11 (`xhisper-hotkey`; the app now sees the Ctrl press, so Alt released first no longer opens the menu bar of T3 Code / VS Code / Firefox: checked 2026-12-13 on a nested X server with an Electron app) | ✅ Xhisper.app hotkey LaunchAgent |
 | Overlay pill with live waveform, History chip, Learned/Unlearn pill | ✅ | ✅ native panel |
 | One pill per dictation, updated in place (no per-stage pop-ups, no Done pill) | ✅ (SIGUSR1 hand-off; pill keeps its size and History chip, text turns to "Transcribing"; real dictations 2026-10-14) | ✅ same design (pill keeps its size and History chip, text turns to "Transcribing", bars ease into the wave; real dictations in TextEdit and Chrome 2026-10-14) |
 | Upload starts beside the silence check and window lookup; duration read from the WAV header | ✅ (pw-record writes a plain 44-byte header: same duration as ffprobe, after SIGTERM or SIGKILL) | ✅ |

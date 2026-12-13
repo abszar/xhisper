@@ -8,6 +8,13 @@
 # bound there. This listener asks the X server for a passive grab on Control_L
 # and Control_R *with Alt (Mod1) already down*, so the server enforces the
 # order itself: Ctrl then Alt never matches, and plain Ctrl is untouched.
+# The grab is synchronous and the Ctrl press is replayed to the focused window
+# (XAllowEvents ReplayKeyboard) instead of being swallowed: an app that saw
+# only Alt go down and up takes it for a lone Alt tap, and Electron apps with
+# a hidden menu bar (T3 Code, VS Code) and Firefox then show their menu bar
+# and give it the keys, so the dictation was pasted into the menu. Seeing
+# Alt+Ctrl, they do nothing. The replay skips passive grabs at the root, ours
+# included, so it never fires the shortcut again.
 # When another client holds the keyboard (Deskflow while the cursor is on the
 # other machine, a game, a lock screen) the grab cannot fire, which is what
 # we want.
@@ -36,7 +43,9 @@ LOCK_MASK = 1 << 1   # Caps Lock
 MOD1_MASK = 1 << 3   # Alt
 MOD2_MASK = 1 << 4   # Num Lock
 KEY_PRESS = 2
+GRAB_MODE_SYNC = 0
 GRAB_MODE_ASYNC = 1
+REPLAY_KEYBOARD = 5  # XAllowEvents mode
 CURRENT_TIME = 0
 DOUBLE_TAP_SECONDS = 0.5
 PIPELINE_MAX_AGE = 1800  # past this an xhisper.pid names a wedged run, not a live one
@@ -161,6 +170,7 @@ def main():
     X11.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
     X11.XGrabKey.argtypes = [c_void_p, c_int, c_uint, c_ulong, c_int, c_int, c_int]
     X11.XUngrabKeyboard.argtypes = [c_void_p, c_ulong]
+    X11.XAllowEvents.argtypes = [c_void_p, c_int, c_ulong]
     X11.XNextEvent.argtypes = [c_void_p, c_void_p]
     X11.XPending.argtypes = [c_void_p]
     X11.XQueryKeymap.argtypes = [c_void_p, c_void_p]
@@ -193,7 +203,7 @@ def main():
     for keycode in keycodes:
         for locks in (0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK):
             X11.XGrabKey(display, keycode, MOD1_MASK | locks, root, 0,
-                         GRAB_MODE_ASYNC, GRAB_MODE_ASYNC)
+                         GRAB_MODE_ASYNC, GRAB_MODE_SYNC)
     X11.XSync(display, 0)
     if grab_errors:
         fail("Alt+Ctrl is already grabbed by another program")
@@ -207,14 +217,23 @@ def main():
         X11.XQueryKeymap(display, keymap)
         return any(ord(keymap[k // 8]) & (1 << (k % 8)) for k in keycodes)
 
-    def drain():
-        # A passive grab turns into a full keyboard grab until the key is
-        # released. Drop it at once so Alt-first shortcuts such as
-        # Ctrl+Alt+T keep reaching the desktop.
-        while X11.XPending(display):
-            X11.XNextEvent(display, event)
+    def replay():
+        # A passive grab turns into a full keyboard grab, frozen until we
+        # answer (sync mode). Hand the Ctrl press on to the focused window and
+        # drop the grab at once, so the app sees Alt+Ctrl rather than a lone
+        # Alt (see the header) and Alt-first shortcuts such as Ctrl+Alt+T
+        # keep reaching the desktop.
+        X11.XAllowEvents(display, REPLAY_KEYBOARD, CURRENT_TIME)
         X11.XUngrabKeyboard(display, CURRENT_TIME)
         X11.XFlush(display)
+
+    def drain():
+        # Ctrl auto-repeats while held, and each repeat fires the grab again
+        # and freezes the keyboard until it is replayed.
+        while X11.XPending(display):
+            X11.XNextEvent(display, event)
+            replay()
+        replay()
 
     event = ctypes.create_string_buffer(192)  # sizeof(XEvent)
     print(f"xhisper-hotkey: press Alt then Ctrl to start/stop dictation ({xhisper})", file=sys.stderr)
@@ -222,8 +241,7 @@ def main():
         X11.XNextEvent(display, event)
         if ctypes.cast(event, ctypes.POINTER(c_int))[0] != KEY_PRESS:
             continue
-        X11.XUngrabKeyboard(display, CURRENT_TIME)
-        X11.XFlush(display)
+        replay()
         live = live_pid(os.path.join(runtime, 'xhisper.pid'), 'xhisper') is not None
         if double_tap.fired(time.monotonic(), live):
             open_history(runtime)
@@ -235,7 +253,7 @@ def main():
         # it just started, so this debounce is required, not an optimisation.
         while ctrl_held():
             drain()
-            time.sleep(0.03)
+            time.sleep(0.01)
         drain()
 
 
