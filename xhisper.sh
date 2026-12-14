@@ -66,6 +66,7 @@ LLM_REQUEST="$RUNTIME_DIR/llm-request.json"
 TRANSCRIPT_FILE="$RUNTIME_DIR/transcript.txt"
 # The language Whisper heard (for stats.jsonl), written by transcribe().
 LANGUAGE_FILE="$RUNTIME_DIR/stt-language.txt"
+STT_RECORDING="$RUNTIME_DIR/xhisper-stt.wav"  # the upload, cut after the last word (stt_audio)
 # The auto-edit system prompt (vocabulary, screen context), 0600, so it never
 # is an argument of a process; removed right after the call.
 LLM_SYSTEM_FILE="$RUNTIME_DIR/llm-system.txt"
@@ -797,6 +798,71 @@ is_silent() {
   LC_ALL=C awk -v v="$voiced" -v m="$min_speech_seconds" 'BEGIN { exit !(v < m) }'
 }
 
+# Whisper decodes a recording over 30 s window by window. When what is left
+# after a window is only the pause before the stop key, it gets a window of its
+# own and Whisper fills it with words nobody said: "Thank you." or
+# "www.feyyaz.tv" pasted at the end (2026-12-14: a 30.16 s recording, and on
+# Groq turbo speech + 0.15 s or 15 s of silence past 30 s always gave "Thank
+# you."; 0.2 to 0.7 s of silence after the last word never did). So such a
+# recording is uploaded cut STT_TAIL_SECONDS after its last voiced run (frames
+# as in voiced_seconds). The stop key's clicks are not speech: short runs in
+# the last second, after a 0.4 s pause, voiced under min-speech-seconds.
+# Prints the cut in seconds, or nothing when there is nothing to cut.
+STT_TAIL_SECONDS=0.7
+speech_end() {
+  ffmpeg -hide_banner -nostats -v error -i "$1" -ac 1 -ar 16000 -f s16le - 2>/dev/null \
+    | python3 -I -c '
+import array, math, sys
+threshold, min_speech, tail = (float(a) for a in sys.argv[1:4])
+data = sys.stdin.buffer.read()
+samples = array.array("h")
+samples.frombytes(data[:len(data) // 2 * 2])
+if sys.byteorder == "big":
+    samples.byteswap()
+size, frame = 480, 0.03
+total = len(samples) / 16000
+levels = []
+for i in range(0, len(samples) - size + 1, size):
+    power = sum(s * s for s in samples[i:i + size]) / size
+    levels.append(10 * math.log10(power / 32768 ** 2) if power else -120.0)
+if not levels:
+    sys.exit()
+loud = max(threshold, sorted(levels)[len(levels) // 10] + 12)
+runs, start = [], None
+for i, level in enumerate(levels + [-120.0]):
+    if level > loud:
+        start = i if start is None else start
+        continue
+    if start is not None and i - start >= 3:
+        runs.append((start, i))
+    start = None
+last = [r for r in runs if r[0] * frame >= total - 1.0]
+if last and len(last) < len(runs):
+    before = runs[-len(last) - 1][1]
+    if sum(e - s for s, e in last) * frame < min_speech and (last[0][0] - before) * frame >= 0.4:
+        runs = runs[:-len(last)]
+if not runs:
+    sys.exit()
+cut = runs[-1][1] * frame + tail
+if cut < total - 0.1:
+    print("%.2f" % cut)' "$silence_threshold" "$min_speech_seconds" "$STT_TAIL_SECONDS"
+}
+
+# The file to upload: a recording over 30 s cut after its last word (see
+# speech_end) into $STT_RECORDING, else the recording itself.
+stt_audio() {
+  local recording="$1" duration="$2" cut
+  if LC_ALL=C awk -v d="$duration" 'BEGIN { exit !(d > 30) }'; then
+    cut=$(speech_end "$recording")
+    if [ -n "$cut" ] && ffmpeg -hide_banner -nostats -v error -y -i "$recording" -t "$cut" -c copy "$STT_RECORDING" 2>/dev/null; then
+      log_line "Trimmed: $(LC_ALL=C awk -v d="$duration" -v c="$cut" 'BEGIN { printf "%.1f", d - c }')s of silence after the last word"
+      printf '%s' "$STT_RECORDING"
+      return
+    fi
+  fi
+  printf '%s' "$recording"
+}
+
 # Feed the API key to curl through stdin instead of argv, so it never shows up
 # in `ps` output.
 curl_auth_config() {
@@ -935,10 +1001,13 @@ transcribe() {
   local recording="$1"
   local logging_start
   logging_start=$(now_seconds)
+  local duration
+  duration=$(get_duration "$recording")
+  recording=$(stt_audio "$recording" "$duration")
   local model="$stt_model"
   if [ -z "$model" ]; then
     local is_long_recording
-    is_long_recording=$(LC_ALL=C awk -v d="$(get_duration "$recording")" -v t="$long_recording_threshold" \
+    is_long_recording=$(LC_ALL=C awk -v d="$duration" -v t="$long_recording_threshold" \
       'BEGIN { print (d > t) ? 1 : 0 }')
     model=$([ "$is_long_recording" = "1" ] && echo "whisper-large-v3" || echo "whisper-large-v3-turbo")
   fi
@@ -1505,7 +1574,7 @@ cleanup() {
   # every 25 ms) and must still see it to rise into the window. The next run
   # clears it before its own pill comes up.
   [ "${KEY_RC:-0}" -eq 5 ] || rm -f "$HISTORYFLAG"
-  rm -f "$RECORDING" "$PIDFILE" "$STOPFILE" "$SUBMITFILE" "$LLM_REQUEST" "$LLM_SYSTEM_FILE" "$CONTEXT_FILE" "$BEFORE_FILE" "$TRANSCRIPT_FILE" "$LANGUAGE_FILE" "$WINDOW_FILE" "$WINDOW_CLASS_FILE" "$RUNTIME_DIR/xhisper.listening" "$RUNTIME_DIR/xhisper.cancel"
+  rm -f "$RECORDING" "$STT_RECORDING" "$PIDFILE" "$STOPFILE" "$SUBMITFILE" "$LLM_REQUEST" "$LLM_SYSTEM_FILE" "$CONTEXT_FILE" "$BEFORE_FILE" "$TRANSCRIPT_FILE" "$LANGUAGE_FILE" "$WINDOW_FILE" "$WINDOW_CLASS_FILE" "$RUNTIME_DIR/xhisper.listening" "$RUNTIME_DIR/xhisper.cancel"
   if [ -n "$SAVED_CLIPBOARD" ]; then
     printf '%s' "$SAVED_CLIPBOARD" | $CLIP_COPY
   fi
