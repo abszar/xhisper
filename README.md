@@ -41,7 +41,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 |---|---|---|
 | Hold-to-talk dictation, paste at cursor | ✅ | ✅ toggle (tap Option → Control), native Cmd+V (TextEdit verified); hold-to-talk (keep Control held) ✅ (TextEdit, iTerm2) |
 | AI auto-edit, tone adaptation, answer guard | ✅ | ✅ (shared code) |
-| Transcription backups: Groq's other model, whisper.cpp on this machine (`stt-local-model`), `--retry` | ⏳ shared code, local model not tried here yet | ✅ large-v3-turbo-q5_0 on Apple silicon (2026-12-15) |
+| Transcription backups: Groq's other model, whisper.cpp on this machine (`stt-local-model`), `--retry` | ✅ large-v3-turbo-q5_0 on an NVIDIA card through Vulkan, else the CPU (2026-12-15) | ✅ large-v3-turbo-q5_0 on Apple silicon (2026-12-15) |
 | Claude backup for auto-edit (`llm-fallback : claude`) | ✅ real Claude, endpoint refused on purpose (2026-12-15) | ✅ (against Groq's real daily limit, 2026-12-15) |
 | Personal dictionary (Whisper hints + auto-edit vocabulary) | ✅ | ✅ (shared code) |
 | `language : en` recheck: accented English that Whisper turned into French is redone in English, real French kept | ⏳ shared code, untested on a real dictation here | ✅ real voice: "Bonjour, comment ça va ?" kept French, English with French words in it kept English (2026-10-22); synthetic accented English redone in English; a real accented-English drift not caught yet ⏳ |
@@ -416,8 +416,8 @@ When the LLM times out, the raw transcription is pasted rather than nothing.
 **Transcription backups.** Groq's free tier also limits transcriptions (100 a day
 per model in December 2026). When the model is refused, xhisper asks Groq's other
 Whisper model. With `stt-local-model`, it then transcribes on your machine with
-[whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`brew install whisper-cpp`),
-which also works offline:
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`brew install whisper-cpp`;
+on Linux build it and put `whisper-cli` in `~/.local/bin`), which also works offline:
 
 ```
 stt-local-model : ~/.local/share/xhisper/ggml-large-v3-turbo-q5_0.bin

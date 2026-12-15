@@ -164,6 +164,21 @@ class Fallback(unittest.TestCase):
         self.assertEqual(argv[argv.index("-l") + 1], "en")
         self.assertIn("coolify, TOSIAM", argv[argv.index("--prompt") + 1])
 
+    def test_local_segment_times_are_asked_for_and_removed(self):
+        # Without them (-nt) whisper-cli cuts at each 30 s and drops the words
+        # there: 222 of 1008 on a 5 minute clip (2026-12-15).
+        setting = self.local("""cat <<'OUT'
+
+[00:00:00.000 --> 00:00:27.500]   We restarted the service [twice].
+[00:00:27.500 --> 00:00:52.920]   [10:30] The response time went down.
+[01:02:03.004 --> 01:02:05.000]   Bye.
+OUT""")
+        text = "We restarted the service [twice]. [10:30] The response time went down. Bye."
+        self.assertEqual(self.transcribe(setting), (text, 0))
+        argv = self.read("argv").split("\n")
+        self.assertNotIn("-nt", argv)
+        self.assertNotIn("--no-timestamps", argv)
+
     def test_local_detects_the_language_when_none_is_set(self):
         self.transcribe(self.local("echo Bonjour") + " language=")
         argv = self.read("argv").split("\n")

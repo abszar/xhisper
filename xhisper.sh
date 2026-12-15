@@ -1086,8 +1086,9 @@ stt_failed() {
 
 # stt-local-model : FILE. whisper.cpp's whisper-cli on this machine, for when
 # the provider gave nothing: no limit, no network, the audio stays here. Prints
-# the text; a log line and status 1 on failure. With language set it writes that
-# language (English, even from French speech), unlike turbo.
+# the text; a log line and status 1 on failure. The segment times are asked for,
+# then removed: with -nt whisper-cli cuts the audio at each 30 s and drops the
+# words there (222 of 1008 on 5 minutes), and translated a French sentence.
 stt_local() {
   local recording="$1" cli output status
   cli=$(PATH="$TOOL_PATH" command -v whisper-cli)
@@ -1096,14 +1097,14 @@ stt_local() {
     return 1
   fi
   output=$(run_capped "$stt_timeout" "$cli" -m "$stt_local_model" -f "$recording" -l "${language:-auto}" \
-    --prompt "$(whisper_prompt)" -nt -np -sns 2>/dev/null < /dev/null)
+    --prompt "$(whisper_prompt)" -np -sns 2>/dev/null < /dev/null)
   status=$?
   if [ "$status" -ne 0 ]; then
     log_line "Local Whisper: failed (exit $status)"
     return 1
   fi
-  # One line per segment, each after a space.
-  printf '%s' "$output" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+  # One line per segment: [00:00:00.000 --> 00:00:27.500]   Text
+  printf '%s' "$output" | LC_ALL=C sed -E 's/^\[[0-9:.]+ --> [0-9:.]+\]//' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
 }
 
 # Prints the text. Status 1: nobody could transcribe the recording (keep it).
