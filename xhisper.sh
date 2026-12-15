@@ -66,7 +66,7 @@ LLM_REQUEST="$RUNTIME_DIR/llm-request.json"
 TRANSCRIPT_FILE="$RUNTIME_DIR/transcript.txt"
 # The language Whisper heard (for stats.jsonl), written by transcribe().
 LANGUAGE_FILE="$RUNTIME_DIR/stt-language.txt"
-STT_RECORDING="$RUNTIME_DIR/xhisper-stt.wav"  # the upload, cut after the last word (stt_audio)
+STT_RECORDING="$RUNTIME_DIR/xhisper-stt.wav"  # the upload, without long silences (stt_audio)
 # The auto-edit system prompt (vocabulary, screen context), 0600, so it never
 # is an argument of a process; removed right after the call.
 LLM_SYSTEM_FILE="$RUNTIME_DIR/llm-system.txt"
@@ -798,25 +798,35 @@ is_silent() {
   LC_ALL=C awk -v v="$voiced" -v m="$min_speech_seconds" 'BEGIN { exit !(v < m) }'
 }
 
-# Whisper decodes a recording over 30 s window by window. When what is left
-# after a window is only the pause before the stop key, it gets a window of its
-# own and Whisper fills it with words nobody said: "Thank you." or
-# "www.feyyaz.tv" pasted at the end (2026-12-14: a 30.16 s recording, and on
-# Groq turbo speech + 0.15 s or 15 s of silence past 30 s always gave "Thank
-# you."; 0.2 to 0.7 s of silence after the last word never did). So such a
-# recording is uploaded cut STT_TAIL_SECONDS after its last voiced run (frames
-# as in voiced_seconds). The stop key's clicks are not speech: short runs in
-# the last second, after a 0.4 s pause, voiced under min-speech-seconds.
-# Prints the cut in seconds, or nothing when there is nothing to cut.
+# Whisper decodes a recording over 30 s window by window, and fills a window
+# with nothing in it with words nobody said: "Thank you." or "www.feyyaz.tv".
+# Two ways to get one, both cut out of the upload:
+# - the pause before the stop key, when it starts a new window (2026-12-14: a
+#   30.16 s recording; on Groq turbo speech + 0.15 s or 15 s of silence past
+#   30 s always gave "Thank you."; 0.2 to 0.7 s of silence after the last word
+#   never did). The upload ends STT_TAIL_SECONDS after the last voiced run
+#   (frames as in voiced_seconds). The stop key's clicks are not speech: short
+#   runs in the last second, after a 0.4 s pause, voiced under
+#   min-speech-seconds.
+# - a pause in the middle (or before the first word) that covers a whole window
+#   (2026-12-15: 34, 45 and 65 s did, 28 s and less did not). Every pause over
+#   STT_PAUSE_SECONDS keeps its first and last second; far under 30 s, as a
+#   cough splits a pause without filling it. To cut no quiet word, a pause is
+#   judged more strictly than the end: nothing 6 dB over the noise floor (or
+#   10 dB under silence-threshold).
+# cut_silence IN OUT writes OUT and prints the seconds cut, "END PAUSES"; it
+# does neither when there is nothing to cut.
 STT_TAIL_SECONDS=0.7
-speech_end() {
+STT_PAUSE_SECONDS=5
+cut_silence() {
   ffmpeg -hide_banner -nostats -v error -i "$1" -ac 1 -ar 16000 -f s16le - 2>/dev/null \
     | python3 -I -c '
-import array, math, sys
-threshold, min_speech, tail = (float(a) for a in sys.argv[1:4])
+import array, math, sys, wave
+threshold, min_speech, tail, pause = (float(a) for a in sys.argv[2:6])
 data = sys.stdin.buffer.read()
+data = data[:len(data) // 2 * 2]
 samples = array.array("h")
-samples.frombytes(data[:len(data) // 2 * 2])
+samples.frombytes(data)
 if sys.byteorder == "big":
     samples.byteswap()
 size, frame = 480, 0.03
@@ -827,35 +837,61 @@ for i in range(0, len(samples) - size + 1, size):
     levels.append(10 * math.log10(power / 32768 ** 2) if power else -120.0)
 if not levels:
     sys.exit()
-loud = max(threshold, sorted(levels)[len(levels) // 10] + 12)
-runs, start = [], None
-for i, level in enumerate(levels + [-120.0]):
-    if level > loud:
-        start = i if start is None else start
-        continue
-    if start is not None and i - start >= 3:
-        runs.append((start, i))
-    start = None
-last = [r for r in runs if r[0] * frame >= total - 1.0]
+floor = sorted(levels)[len(levels) // 10]
+
+def runs_over(bar):
+    runs, start = [], None
+    for i, level in enumerate(levels + [-math.inf]):
+        if level > bar:
+            start = i if start is None else start
+            continue
+        if start is not None and i - start >= 3:
+            runs.append((start * frame, i * frame))
+        start = None
+    return runs
+
+runs = runs_over(max(threshold, floor + 12))
+last = [r for r in runs if r[0] >= total - 1.0]
 if last and len(last) < len(runs):
     before = runs[-len(last) - 1][1]
-    if sum(e - s for s, e in last) * frame < min_speech and (last[0][0] - before) * frame >= 0.4:
+    if sum(e - s for s, e in last) < min_speech and last[0][0] - before >= 0.4:
         runs = runs[:-len(last)]
 if not runs:
     sys.exit()
-cut = runs[-1][1] * frame + tail
-if cut < total - 0.1:
-    print("%.2f" % cut)' "$silence_threshold" "$min_speech_seconds" "$STT_TAIL_SECONDS"
+speech_end = runs[-1][1]
+end = speech_end + tail
+if end >= total - 0.1:
+    end = total
+keep, start, heard = [], 0.0, 0.0
+for s, e in runs_over(max(threshold - 10, floor + 6)):
+    if s >= speech_end:
+        break
+    if s - heard > pause:
+        keep.append((start, heard + 1))
+        start = s - 1
+    heard = e
+keep.append((start, end))
+if end == total and len(keep) == 1:
+    sys.exit()
+with wave.open(sys.argv[1], "wb") as out:
+    out.setnchannels(1)
+    out.setsampwidth(2)
+    out.setframerate(16000)
+    for s, e in keep:
+        out.writeframes(data[round(s * 16000) * 2:round(e * 16000) * 2])
+print("%.2f %.2f" % (total - end, end - sum(e - s for s, e in keep)))' "$2" "$silence_threshold" "$min_speech_seconds" "$STT_TAIL_SECONDS" "$STT_PAUSE_SECONDS"
 }
 
-# The file to upload: a recording over 30 s cut after its last word (see
-# speech_end) into $STT_RECORDING, else the recording itself.
+# The file to upload: a recording over 30 s without its silent end and long
+# pauses (see cut_silence) in $STT_RECORDING, else the recording itself.
 stt_audio() {
   local recording="$1" duration="$2" cut
   if LC_ALL=C awk -v d="$duration" 'BEGIN { exit !(d > 30) }'; then
-    cut=$(speech_end "$recording")
-    if [ -n "$cut" ] && ffmpeg -hide_banner -nostats -v error -y -i "$recording" -t "$cut" -c copy "$STT_RECORDING" 2>/dev/null; then
-      log_line "Trimmed: $(LC_ALL=C awk -v d="$duration" -v c="$cut" 'BEGIN { printf "%.1f", d - c }')s of silence after the last word"
+    if cut=$(cut_silence "$recording" "$STT_RECORDING" 2>/dev/null) && [ -n "$cut" ]; then
+      log_line "Trimmed: $(LC_ALL=C awk -v c="$cut" 'BEGIN {
+        split(c, s, " ")
+        if (s[1] > 0) printf "%.1fs of silence after the last word%s", s[1], (s[2] > 0 ? ", " : "")
+        if (s[2] > 0) printf "%.1fs of long pauses", s[2] }')"
       printf '%s' "$STT_RECORDING"
       return
     fi

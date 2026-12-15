@@ -200,7 +200,7 @@ class FakeWhisper(http.server.BaseHTTPRequestHandler):
 
 
 TRANSCRIBE = ["log_line", "now_seconds", "elapsed_since", "logging_end_and_write_to_logfile",
-              "get_duration", "speech_end", "stt_audio", "curl_auth_config", "whisper_prompt", "strip_prompt_echo",
+              "get_duration", "cut_silence", "stt_audio", "curl_auth_config", "whisper_prompt", "strip_prompt_echo",
               "looks_foreign", "stt_request", "stt_logprob", "recheck_language",
               "response_language", "transcribe"]
 
