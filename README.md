@@ -41,6 +41,7 @@ Voice-to-text dictation at cursor for **Linux and macOS**. Based on [imaginalnik
 |---|---|---|
 | Hold-to-talk dictation, paste at cursor | ✅ | ✅ toggle (tap Option → Control), native Cmd+V (TextEdit verified); hold-to-talk (keep Control held) ✅ (TextEdit, iTerm2) |
 | AI auto-edit, tone adaptation, answer guard | ✅ | ✅ (shared code) |
+| Claude backup for auto-edit (`llm-fallback : claude`) | ⏳ shared code, not tried here yet | ✅ (against Groq's real daily limit, 2026-12-15) |
 | Personal dictionary (Whisper hints + auto-edit vocabulary) | ✅ | ✅ (shared code) |
 | `language : en` recheck: accented English that Whisper turned into French is redone in English, real French kept | ⏳ shared code, untested on a real dictation here | ✅ real voice: "Bonjour, comment ça va ?" kept French, English with French words in it kept English (2026-10-22); synthetic accented English redone in English; a real accented-English drift not caught yet ⏳ |
 | `--toggle` mode, Escape to cancel, sound cues | ✅ | ✅ (toggle and Escape verified in TextEdit; the agent swallows Escape) |
@@ -409,6 +410,14 @@ Leave `stt-api-key` / `llm-api-key` empty for local servers that don't require a
 
 Each endpoint has its own timeout (`stt-timeout`, `llm-timeout`, in seconds).
 When the LLM times out, the raw transcription is pasted rather than nothing.
+
+**Claude as a backup.** Groq's free tier allows a limited number of auto-edits a
+day (100 per model in December 2026). With `llm-fallback : claude`, when the LLM
+fails or its limit is reached, xhisper cleans the text with the
+[Claude Code](https://claude.com/claude-code) command instead. It needs `claude`
+installed and logged in, counts towards your Claude plan, takes about 2 seconds
+(8 at most, then the raw text is pasted) and sends the dictation to Anthropic.
+Off by default.
 
 ### View logs
 

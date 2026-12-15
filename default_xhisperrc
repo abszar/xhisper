@@ -132,6 +132,9 @@ tone-adaptation          : true
 # llm-api-key :
 # llm-model   : qwen/qwen3.8-27b  # Groq retires models: if auto-edit is always rejected, check xhisper --log
 # llm-timeout : 30            # seconds before the raw transcription is pasted instead
+# llm-fallback : claude       # when the LLM fails or its limit is reached, clean the text with the
+#                             # Claude Code command (claude, logged in with your plan) instead; it
+#                             # sends the text to Anthropic. Empty (default) = paste the raw text.
 #
 # Local Whisper example (whisper.cpp server):
 # stt-url     : http://localhost:8080/v1

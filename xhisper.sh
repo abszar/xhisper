@@ -252,6 +252,7 @@ llm_url="https://api.groq.com/openai/v1"
 llm_api_key=""
 llm_model="qwen/qwen3.8-27b"
 llm_timeout=30
+llm_fallback=""
 if [ "$OS" = "Darwin" ]; then
   # Cue sounds out of the box on the Mac. A key present in xhisperrc with an
   # empty value still means silent.
@@ -316,6 +317,7 @@ if [ -f "$CONFIG_FILE" ]; then
       llm-api-key) llm_api_key="$value" ;;
       llm-model) llm_model="$value" ;;
       llm-timeout) llm_timeout="$value" ;;
+      llm-fallback) llm_fallback="$value" ;;
     esac
   done < "$CONFIG_FILE"
 fi
@@ -368,7 +370,7 @@ kill_tree() {
 }
 
 # Past every timeout the pipeline can hit, a live instance is wedged, not busy.
-stuck_after=$(( max_recording_seconds + stt_timeout + llm_timeout + 60 ))
+stuck_after=$(( max_recording_seconds + stt_timeout + llm_timeout + 60 ))  # the 60 covers claude_edit
 # Same bound for the overlay: past it, a pill on screen is a leak, not a status.
 export XHISPER_OVERLAY_MAX_SECONDS="$stuck_after"
 # App icon pocket and bar colours on the pill (macOS; the GTK pill ignores them).
@@ -1299,10 +1301,60 @@ llm_request_body() {
   }'
 }
 
+# run_capped SECONDS COMMAND...: the command's output and exit status, 124 once
+# the time is up (macOS has no timeout). The command's children go with it: one
+# left behind would hold the $(...) that reads the output open.
+run_capped() {
+  python3 -I -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    status = p.wait(float(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    status = 124
+try:
+    os.killpg(p.pid, signal.SIGKILL)
+except OSError:
+    pass
+sys.exit(status)' "$@"
+}
+
+# llm-fallback : claude. The Claude Code command, logged in with the user's own
+# plan, cleans the text when the LLM endpoint gave nothing (limit reached, down).
+# Text on stdin -> cleaned text; nothing, and a log line, on any failure.
+# - The system prompt is read from $LLM_SYSTEM_FILE, never an argument (ps).
+# - An ANTHROPIC_API_KEY (~/.env is sourced) would be billed instead of the plan.
+# - --safe-mode and no setting source: the user's CLAUDE.md, hooks, plugins and
+#   MCP servers stay out of it. --tools "": it can only answer text.
+# - sonnet: a steady ~2 s; haiku took 2 to 6 s (2026-12-15).
+# - It prints its errors ("Not logged in") on stdout: only exit 0 is text.
+CLAUDE_MODEL=sonnet
+CLAUDE_TIMEOUT=8
+CLAUDE_PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"  # a LaunchAgent's PATH has none of these
+claude_edit() {
+  local claude output status
+  claude=$(PATH="$CLAUDE_PATH" command -v claude)
+  if [ -z "$claude" ]; then
+    log_line "Claude fallback: no claude command"
+    return
+  fi
+  output=$(cd "$RUNTIME_DIR" && PATH="$CLAUDE_PATH" run_capped "$CLAUDE_TIMEOUT" \
+    env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u CLAUDECODE \
+    "$claude" -p --model "$CLAUDE_MODEL" --tools "" --safe-mode --setting-sources "" \
+    --strict-mcp-config --no-session-persistence --system-prompt-file "$LLM_SYSTEM_FILE" 2>/dev/null)
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    log_line "Claude fallback: failed (exit $status) ${output:0:200}"
+    return
+  fi
+  log_line "Claude fallback: answered"
+  printf '%s' "$output"
+}
+
 # The longest wait for a second try. A "too many requests" answer names its own
 # wait (Retry-After) and curl --retry sleeps that long, outside --max-time:
 # Groq's daily limit used up (15 min) kept a dictation on "Editing", holding the
-# lock (2026-12-15). Past this, the raw text is pasted. The transcription has no
+# lock (2026-12-15). Past this, llm-fallback or the raw text. The transcription has no
 # text to fall back on, so it may wait up to stt-timeout.
 LLM_RETRY_SECONDS=5
 auto_edit_text() {
@@ -1320,9 +1372,9 @@ auto_edit_text() {
   # The tags mark the dictation as data: without them, a dictated question shown
   # next to a chat on screen (screen-context) got answered instead of cleaned.
   ( umask 077; printf '%s' "$system_prompt" > "$LLM_SYSTEM_FILE" )
-  printf '<transcript>\n%s\n</transcript>' "$raw_text" \
-    | llm_request_body "$LLM_SYSTEM_FILE" "$llm_model" > "$LLM_REQUEST" 2>/dev/null
-  rm -f "$LLM_SYSTEM_FILE"
+  local message
+  message=$(printf '<transcript>\n%s\n</transcript>' "$raw_text")
+  printf '%s' "$message" | llm_request_body "$LLM_SYSTEM_FILE" "$llm_model" > "$LLM_REQUEST" 2>/dev/null
 
   local response
   response=$(curl_auth_config "$llm_api_key" | curl -K - -s -X POST "${llm_url}/chat/completions" \
@@ -1335,6 +1387,11 @@ auto_edit_text() {
   # A retried request prints both bodies, so only the last document counts.
   local edited
   edited=$(printf '%s' "$response" | jq -s -r '.[-1].choices[0].message.content // empty' 2>/dev/null)
+  if [ -z "$edited" ] && [ "$llm_fallback" = "claude" ]; then
+    log_line "Auto-edit: $llm_model gave nothing, trying Claude ($(printf '%s' "$response" | jq -s -r '.[-1].error.message // "no answer"' 2>/dev/null))"
+    edited=$(printf '%s' "$message" | claude_edit)
+  fi
+  rm -f "$LLM_SYSTEM_FILE"
 
   # Drop the transcript tags if the model echoed them.
   edited="${edited#<transcript>}"
