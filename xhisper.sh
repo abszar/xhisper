@@ -966,6 +966,7 @@ stt_request() {
   local recording="$1" model="$2" lang="$3" format="$4" prompt="$5"
   local curl_args=(-s -X POST "${stt_url}/audio/transcriptions"
     --connect-timeout 5 --max-time "$stt_timeout" --retry 1 --retry-delay 1
+    --retry-max-time "$stt_timeout"  # see LLM_RETRY_SECONDS
     -H "Content-Type: multipart/form-data"
     -F "file=@$recording"
     -F "model=$model"
@@ -1298,6 +1299,12 @@ llm_request_body() {
   }'
 }
 
+# The longest wait for a second try. A "too many requests" answer names its own
+# wait (Retry-After) and curl --retry sleeps that long, outside --max-time:
+# Groq's daily limit used up (15 min) kept a dictation on "Editing", holding the
+# lock (2026-12-15). Past this, the raw text is pasted. The transcription has no
+# text to fall back on, so it may wait up to stt-timeout.
+LLM_RETRY_SECONDS=5
 auto_edit_text() {
   local raw_text="$1"
   local tone="$2"
@@ -1320,6 +1327,7 @@ auto_edit_text() {
   local response
   response=$(curl_auth_config "$llm_api_key" | curl -K - -s -X POST "${llm_url}/chat/completions" \
     --connect-timeout 5 --max-time "$llm_timeout" --retry 1 --retry-delay 1 \
+    --retry-max-time "$LLM_RETRY_SECONDS" \
     -H "Content-Type: application/json" \
     --data-binary "@$LLM_REQUEST")
   rm -f "$LLM_REQUEST"
