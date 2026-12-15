@@ -84,8 +84,8 @@ class RateLimit(unittest.TestCase):
             'now_seconds() { echo 0; }; build_edit_prompt() { echo clean; }; '
             'log_line() { printf "%s\\n" "$*" >> "$D/log"; }; logging_end_and_write_to_logfile() { :; }\n'
             'llm_url="$U"; stt_url="$U"; llm_api_key=k; stt_api_key=k; llm_model=m; '
-            'llm_timeout=30; LLM_RETRY_SECONDS=5; stt_timeout=3; LLM_SYSTEM_FILE="$D/sys"; LLM_REQUEST="$D/req"; RUNTIME_DIR="$D"; '
-            'llm_fallback="$F"; CLAUDE_MODEL=sonnet; CLAUDE_TIMEOUT=2; CLAUDE_PATH="$D/bin:/usr/bin:/bin"\n')
+            'llm_timeout=30; RETRY_SECONDS=5; stt_timeout=3; LLM_SYSTEM_FILE="$D/sys"; LLM_REQUEST="$D/req"; RUNTIME_DIR="$D"; '
+            'llm_fallback="$F"; CLAUDE_MODEL=sonnet; CLAUDE_TIMEOUT=2; TOOL_PATH="$D/bin:/usr/bin:/bin"\n')
         start = time.monotonic()
         r = subprocess.run([BASH, "-c", shell_functions("curl_auth_config", *names) + prelude + body],
                            capture_output=True, text=True, timeout=25,

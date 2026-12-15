@@ -126,6 +126,9 @@ tone-adaptation          : true
 # stt-api-key :
 # stt-model   :
 # stt-timeout : 90            # seconds before the request is given up on
+# stt-local-model : ~/.local/share/xhisper/ggml-small.bin
+#                             # when the API fails or its limit is reached, transcribe on this machine
+#                             # with whisper.cpp (whisper-cli) and this model. Empty (default) = off.
 #
 # LLM (auto-edit):
 # llm-url     : https://api.groq.com/openai/v1

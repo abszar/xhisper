@@ -202,7 +202,7 @@ class FakeWhisper(http.server.BaseHTTPRequestHandler):
 TRANSCRIBE = ["log_line", "now_seconds", "elapsed_since", "logging_end_and_write_to_logfile",
               "get_duration", "cut_silence", "stt_audio", "curl_auth_config", "whisper_prompt", "strip_prompt_echo",
               "looks_foreign", "stt_request", "stt_logprob", "recheck_language",
-              "response_language", "transcribe"]
+              "response_language", "stt_failed", "transcribe"]
 
 
 @unittest.skipUnless(HAS_JQ and shutil.which("curl"), "curl and jq needed")
@@ -223,7 +223,7 @@ class Language(StateDir):
 
     def transcribe(self, settings):
         prelude = (
-            'stt_url=http://127.0.0.1:%d stt_api_key=k stt_timeout=5 transcription_prompt= '
+            'stt_url=http://127.0.0.1:%d stt_api_key=k stt_timeout=5 RETRY_SECONDS=5 stt_local_model= transcription_prompt= '
             'long_recording_threshold=1000 OS=$(uname) RUNTIME_DIR=$S LOGFILE=$S/log '
             'LANGUAGE_FILE=$S/lang RECHECK_MARGIN=0.15 '
             'ENGLISH_HINT="Hello, this is an English dictation."\n' % self.server.server_port)

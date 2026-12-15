@@ -85,6 +85,8 @@ export XHISPER_HISTORY_FILE="$HISTORY_FILE"
 # timings only, never any text. 0600, appended, never trimmed.
 STATS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/xhisper/stats.jsonl"
 export XHISPER_STATS_FILE="$STATS_FILE"
+# Recordings nobody could transcribe, for --retry (0600, the last ten).
+FAILED_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/xhisper/failed"
 
 usage() {
   cat <<EOF
@@ -105,6 +107,8 @@ Options:
               Needs a trigger that fires once per press, like xhisper-hotkey
   --history   Show the last dictations, with a copy button for each
   --stats     Open the History window on its Stats tab
+  --retry     Transcribe again the recordings kept after a failure; the text
+              goes to the clipboard and the History window
 
 While recording, press Escape to cancel.
   --help      Show this help and exit
@@ -123,6 +127,7 @@ LOCAL_MODE=0
 TOGGLE_MODE=0
 HISTORY_MODE=0
 STATS_MODE=0
+RETRY_MODE=0
 WRAP_KEY=""
 for arg in "$@"; do
   case "$arg" in
@@ -155,6 +160,9 @@ for arg in "$@"; do
       ;;
     --stats)
       STATS_MODE=1
+      ;;
+    --retry)
+      RETRY_MODE=1
       ;;
     --help|-h)
       usage
@@ -248,6 +256,7 @@ stt_url="https://api.groq.com/openai/v1"
 stt_api_key=""
 stt_model=""
 stt_timeout=90
+stt_local_model=""
 llm_url="https://api.groq.com/openai/v1"
 llm_api_key=""
 llm_model="qwen/qwen3.8-27b"
@@ -313,6 +322,7 @@ if [ -f "$CONFIG_FILE" ]; then
       stt-api-key) stt_api_key="$value" ;;
       stt-model) stt_model="$value" ;;
       stt-timeout) stt_timeout="$value" ;;
+      stt-local-model) stt_local_model="${value/#\~/$HOME}" ;;
       llm-url) llm_url="$value" ;;
       llm-api-key) llm_api_key="$value" ;;
       llm-model) llm_model="$value" ;;
@@ -370,7 +380,9 @@ kill_tree() {
 }
 
 # Past every timeout the pipeline can hit, a live instance is wedged, not busy.
-stuck_after=$(( max_recording_seconds + stt_timeout + llm_timeout + 60 ))  # the 60 covers claude_edit
+# stt-timeout twice: a provider that never answers, then whisper-cli (stt_local).
+# The 60 covers claude_edit.
+stuck_after=$(( max_recording_seconds + stt_timeout * 2 + llm_timeout + 60 ))
 # Same bound for the overlay: past it, a pill on screen is a leak, not a status.
 export XHISPER_OVERLAY_MAX_SECONDS="$stuck_after"
 # App icon pocket and bar colours on the pill (macOS; the GTK pill ignores them).
@@ -384,6 +396,7 @@ if [ -f "$PIDFILE" ]; then
       # In toggle mode the next press is the stop. Harmless if that instance is
       # already transcribing: cleanup() removes the flag.
       [ "$TOGGLE_MODE" -eq 1 ] && touch "$STOPFILE"
+      [ "$RETRY_MODE" -eq 1 ] && echo "xhisper: a dictation is running, retry after it" >&2
       exit 0
     fi
     # With its children: a wedged instance is usually blocked in one of them
@@ -963,12 +976,41 @@ foreign = sum(1 for c in text if c.isalpha() and ord(c) > 127)
 sys.exit(0 if hits >= 2 or foreign >= 3 else 1)'
 }
 
+# The longest wait for a second try of a request. A "too many requests" answer
+# names its own wait (Retry-After) and curl --retry sleeps that long, outside
+# --max-time: Groq's daily limit used up (15 min) kept a dictation on "Editing",
+# holding the lock (2026-12-15). Past this, the fallbacks: another Whisper or
+# llm-fallback.
+RETRY_SECONDS=5
+
+# Where claude and whisper-cli are looked for: a LaunchAgent's PATH has none of
+# the last three.
+TOOL_PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+
+# run_capped SECONDS COMMAND...: the command's output and exit status, 124 once
+# the time is up (macOS has no timeout). The command's children go with it: one
+# left behind would hold the $(...) that reads the output open.
+run_capped() {
+  python3 -I -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    status = p.wait(float(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    status = 124
+try:
+    os.killpg(p.pid, signal.SIGKILL)
+except OSError:
+    pass
+sys.exit(status)' "$@"
+}
+
 # One transcription request; prints the raw response. $3 empty = auto-detect.
 stt_request() {
   local recording="$1" model="$2" lang="$3" format="$4" prompt="$5"
   local curl_args=(-s -X POST "${stt_url}/audio/transcriptions"
     --connect-timeout 5 --max-time "$stt_timeout" --retry 1 --retry-delay 1
-    --retry-max-time "$stt_timeout"  # see LLM_RETRY_SECONDS
+    --retry-max-time "$RETRY_SECONDS"
     -H "Content-Type: multipart/form-data"
     -F "file=@$recording"
     -F "model=$model"
@@ -1036,6 +1078,35 @@ recheck_language() {
   if [ "$choice" = "en" ]; then printf '%s' "$en_text"; else printf '%s' "$first"; fi
 }
 
+# True when a transcription response (last document) holds no text at all: an
+# error, or nothing. An empty text is an answer: nothing was heard.
+stt_failed() {
+  ! printf '%s' "$1" | jq -s -e '.[-1] | has("text")' > /dev/null 2>&1
+}
+
+# stt-local-model : FILE. whisper.cpp's whisper-cli on this machine, for when
+# the provider gave nothing: no limit, no network, the audio stays here. Prints
+# the text; a log line and status 1 on failure. With language set it writes that
+# language (English, even from French speech), unlike turbo.
+stt_local() {
+  local recording="$1" cli output status
+  cli=$(PATH="$TOOL_PATH" command -v whisper-cli)
+  if [ -z "$cli" ] || [ ! -f "$stt_local_model" ]; then
+    log_line "Local Whisper: $([ -z "$cli" ] && echo "no whisper-cli command" || echo "no model at $stt_local_model")"
+    return 1
+  fi
+  output=$(run_capped "$stt_timeout" "$cli" -m "$stt_local_model" -f "$recording" -l "${language:-auto}" \
+    --prompt "$(whisper_prompt)" -nt -np -sns 2>/dev/null < /dev/null)
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    log_line "Local Whisper: failed (exit $status)"
+    return 1
+  fi
+  # One line per segment, each after a space.
+  printf '%s' "$output" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+}
+
+# Prints the text. Status 1: nobody could transcribe the recording (keep it).
 transcribe() {
   local recording="$1"
   local logging_start
@@ -1059,8 +1130,26 @@ transcribe() {
   local raw_response
   raw_response=$(stt_request "$recording" "$model" "$language" "$format" "$(whisper_prompt)")
   # A retried request prints both bodies, so only the last document counts.
-  local transcription
+  local transcription failed=0 is_local=0 api_error
+  stt_failed "$raw_response" && failed=1
+  api_error=$(printf '%s' "$raw_response" | jq -s -r '.[-1].error.message // empty' 2>/dev/null)
+  # Refused (Groq's free tier: 100 transcriptions a day for each model): the
+  # other auto-picked model has its own limit. No answer at all = no network,
+  # where asking again would only cost time.
+  if [ "$failed" -eq 1 ] && [ -z "$stt_model" ] && [ -n "$api_error" ]; then
+    local other="whisper-large-v3"
+    [ "$model" = "$other" ] && other="whisper-large-v3-turbo"
+    log_line "Transcription: $model refused, trying $other ($api_error)"
+    model="$other"
+    raw_response=$(stt_request "$recording" "$model" "$language" "$format" "$(whisper_prompt)")
+    stt_failed "$raw_response" || failed=0
+    api_error=$(printf '%s' "$raw_response" | jq -s -r '.[-1].error.message // empty' 2>/dev/null)
+  fi
   transcription=$(printf '%s' "$raw_response" | jq -s -r '.[-1].text // empty' 2>/dev/null | sed 's/^ //')
+  if [ "$failed" -eq 1 ] && [ -n "$stt_local_model" ]; then
+    log_line "Transcription: $model gave nothing, trying this machine (${api_error:-no answer})"
+    transcription=$(stt_local "$recording") && failed=0 is_local=1
+  fi
   transcription=$(strip_prompt_echo "$transcription")
 
   # Before the recheck, which overwrites it when it runs.
@@ -1073,13 +1162,12 @@ transcribe() {
   fi
 
   # Only with the auto-picked Groq models: the recheck names whisper-large-v3.
-  if [ -n "$transcription" ] && [ "$language" = "en" ] && [ -z "$stt_model" ] && looks_foreign "$transcription"; then
+  if [ -n "$transcription" ] && [ "$language" = "en" ] && [ -z "$stt_model" ] \
+     && [ "$is_local" -eq 0 ] && looks_foreign "$transcription"; then
     transcription=$(strip_prompt_echo "$(recheck_language "$recording" "$transcription")")
   fi
 
   if [ -z "$transcription" ]; then
-    local api_error
-    api_error=$(printf '%s' "$raw_response" | jq -s -r '.[-1].error.message // empty' 2>/dev/null)
     log_line "=== Transcription Error ==="
     log_line "Model: [$model]"
     log_line "Response: [${api_error:-$raw_response}]"
@@ -1087,6 +1175,45 @@ transcribe() {
 
   logging_end_and_write_to_logfile "Transcription" "$transcription" "$logging_start"
   printf '%s' "$transcription"
+  return "$failed"
+}
+
+# The recording of a failed transcription goes to FAILED_DIR instead of being
+# deleted by cleanup().
+keep_recording() {
+  ( umask 077
+    mkdir -p "$FAILED_DIR" && chmod 700 "$FAILED_DIR" \
+      && cp "$RECORDING" "$FAILED_DIR/$(date '+%Y-%m-%d_%H%M%S').wav" && rm -f "$RECORDING" ) || return 1
+  local old
+  for old in $(cd "$FAILED_DIR" && ls | sort -r | tail -n +11); do
+    rm -f "$FAILED_DIR/$old"
+  done
+}
+
+# --retry: every kept recording, oldest first. The texts go to stdout, the
+# clipboard and the History; a recording goes away once it has been heard.
+retry_failed() {
+  local recording text all="" failed=0 found=0
+  for recording in "$FAILED_DIR"/*.wav; do
+    [ -f "$recording" ] || continue
+    found=1
+    if ! text=$(transcribe "$recording"); then
+      echo "xhisper: $(basename "$recording") still cannot be transcribed, kept (see xhisper --log)" >&2
+      failed=1
+      continue
+    fi
+    rm -f "$recording"
+    [ -n "$text" ] || continue
+    [ "$auto_edit" = "true" ] && text=$(auto_edit_text "$text" "")
+    save_history "$text" ""
+    all="$all${all:+$'\n\n'}$text"
+  done
+  [ "$found" -eq 1 ] || echo "No failed recording is waiting." >&2
+  if [ -n "$all" ]; then
+    printf '%s\n' "$all"
+    printf '%s' "$all" | $CLIP_COPY
+  fi
+  return "$failed"
 }
 
 get_active_window() {
@@ -1301,24 +1428,6 @@ llm_request_body() {
   }'
 }
 
-# run_capped SECONDS COMMAND...: the command's output and exit status, 124 once
-# the time is up (macOS has no timeout). The command's children go with it: one
-# left behind would hold the $(...) that reads the output open.
-run_capped() {
-  python3 -I -c '
-import os, signal, subprocess, sys
-p = subprocess.Popen(sys.argv[2:], start_new_session=True)
-try:
-    status = p.wait(float(sys.argv[1]))
-except subprocess.TimeoutExpired:
-    status = 124
-try:
-    os.killpg(p.pid, signal.SIGKILL)
-except OSError:
-    pass
-sys.exit(status)' "$@"
-}
-
 # llm-fallback : claude. The Claude Code command, logged in with the user's own
 # plan, cleans the text when the LLM endpoint gave nothing (limit reached, down).
 # Text on stdin -> cleaned text; nothing, and a log line, on any failure.
@@ -1330,15 +1439,14 @@ sys.exit(status)' "$@"
 # - It prints its errors ("Not logged in") on stdout: only exit 0 is text.
 CLAUDE_MODEL=sonnet
 CLAUDE_TIMEOUT=8
-CLAUDE_PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"  # a LaunchAgent's PATH has none of these
 claude_edit() {
   local claude output status
-  claude=$(PATH="$CLAUDE_PATH" command -v claude)
+  claude=$(PATH="$TOOL_PATH" command -v claude)
   if [ -z "$claude" ]; then
     log_line "Claude fallback: no claude command"
     return
   fi
-  output=$(cd "$RUNTIME_DIR" && PATH="$CLAUDE_PATH" run_capped "$CLAUDE_TIMEOUT" \
+  output=$(cd "$RUNTIME_DIR" && PATH="$TOOL_PATH" run_capped "$CLAUDE_TIMEOUT" \
     env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u CLAUDECODE \
     "$claude" -p --model "$CLAUDE_MODEL" --tools "" --safe-mode --setting-sources "" \
     --strict-mcp-config --no-session-persistence --system-prompt-file "$LLM_SYSTEM_FILE" 2>/dev/null)
@@ -1351,12 +1459,6 @@ claude_edit() {
   printf '%s' "$output"
 }
 
-# The longest wait for a second try. A "too many requests" answer names its own
-# wait (Retry-After) and curl --retry sleeps that long, outside --max-time:
-# Groq's daily limit used up (15 min) kept a dictation on "Editing", holding the
-# lock (2026-12-15). Past this, llm-fallback or the raw text. The transcription has no
-# text to fall back on, so it may wait up to stt-timeout.
-LLM_RETRY_SECONDS=5
 auto_edit_text() {
   local raw_text="$1"
   local tone="$2"
@@ -1379,7 +1481,7 @@ auto_edit_text() {
   local response
   response=$(curl_auth_config "$llm_api_key" | curl -K - -s -X POST "${llm_url}/chat/completions" \
     --connect-timeout 5 --max-time "$llm_timeout" --retry 1 --retry-delay 1 \
-    --retry-max-time "$LLM_RETRY_SECONDS" \
+    --retry-max-time "$RETRY_SECONDS" \
     -H "Content-Type: application/json" \
     --data-binary "@$LLM_REQUEST")
   rm -f "$LLM_REQUEST"
@@ -1734,6 +1836,12 @@ else
   fi
 fi
 
+if [ "$RETRY_MODE" -eq 1 ]; then
+  FINAL_OVERLAY=1  # no pill of ours to hide
+  retry_failed
+  exit $?
+fi
+
 # Show recording overlay immediately
 show_status recording
 
@@ -1884,11 +1992,15 @@ fi
 
 show_status transcribing
 wait "$TRANSCRIBE_PID" 2>/dev/null
+TRANSCRIBE_STATUS=$?
 TRANSCRIBE_PID=""  # done: its pid may be reused, never signal it again
 TRANSCRIPTION=$(cat "$TRANSCRIPT_FILE" 2>/dev/null)
 rm -f "$TRANSCRIPT_FILE"
 
 if [ -z "$TRANSCRIPTION" ]; then
+  if [ "$TRANSCRIBE_STATUS" -ne 0 ] && keep_recording; then
+    fail "transcription failed, recording kept: 'xhisper --retry' tries it again, 'xhisper --log' has the API response"
+  fi
   fail "transcription failed — see 'xhisper --log' for the API response"
 fi
 
