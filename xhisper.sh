@@ -379,6 +379,25 @@ kill_tree() {
   kill $all 2>/dev/null
 }
 
+# Stop the recorder and reap it. A recorder whose audio device hung can ignore
+# SIGTERM (2026-12-18: rec stuck in CoreAudio, and a bare `wait` held the run,
+# its lock and the pill for minutes): after 2 s it gets SIGKILL. What it wrote
+# so far is still transcribed. Sets REC_KILLED=1 when it had to.
+REC_KILLED=0
+stop_recorder() {
+  local pid="$1" i=0
+  kill "$pid" 2>/dev/null
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null
+    REC_KILLED=1
+  fi
+  wait "$pid" 2>/dev/null
+}
+
 # Past every timeout the pipeline can hit, a live instance is wedged, not busy.
 # stt-timeout twice: a provider that never answers, then whisper-cli (stt_local).
 # The 60 covers claude_edit.
@@ -1554,6 +1573,29 @@ except ValueError:
     max_seconds = 0
 deadline = time.time() + max_seconds if max_seconds > 0 else None
 
+# A microphone that stops sending sound (2026-12-18: a USB mic stalled after
+# 2 s and the user spoke into nothing for a minute) shows as a recording file
+# that stops growing. The recorder appends ~32 KB/s, in chunks a quarter second
+# apart at most, so 4 s without growth (or without a file, which leaves time
+# for a Bluetooth mic to wake up) is a dead stream: stop, keep what was heard.
+recording = os.environ.get('XHISPER_RECORDING')
+STALL_SECONDS = 4.0
+rec_size, rec_changed = -1, time.time()
+
+def recording_stalled():
+    global rec_size, rec_changed
+    if not recording:
+        return False
+    try:
+        size = os.path.getsize(recording)
+    except OSError:
+        size = -1
+    now = time.time()
+    if size != rec_size:
+        rec_size, rec_changed = size, now
+        return False
+    return now - rec_changed > STALL_SECONDS
+
 def finish(reason, code=0):
     print(reason)
     raise SystemExit(code)
@@ -1566,6 +1608,8 @@ def stop_requested():
         return ('stop requested (xhisper --stop or --toggle)', 0)
     if historyflag and os.path.exists(historyflag):
         return ('cancelled (History button)', 5)
+    if recording_stalled():
+        return ('microphone stopped sending sound', 0)
     return None
 
 # Each backend provides read_keys() -> set of pressed key codes, ESC (its code
@@ -1889,8 +1933,7 @@ STOP_TIME=$(now_seconds)
 # No pause after this: once the recorder has exited its file is complete,
 # header included (checked on pw-record, 2026-10-14); a 0.2 s sleep here only
 # delayed every paste.
-kill $REC_PID 2>/dev/null
-wait $REC_PID 2>/dev/null
+stop_recorder "$REC_PID"
 
 # The recording is over: let the video or music play on, before anything else
 # (sounds, upload). Cancelled runs resume too.
@@ -1970,6 +2013,7 @@ fi
 log_line "=== Recording ==="
 log_line "Duration: ${RECORDING_DURATION}s, Size: ${RECORDING_SIZE} bytes"
 log_line "Ended because: ${KEY_REASON:-unknown}"
+[ "$REC_KILLED" -eq 1 ] && log_line "Recorder: ignored the stop, killed after 2s"
 [ "$MEDIA_RESUMED" -eq 1 ] && log_line "Media: paused while recording, resumed"
 
 # Speed: the upload to Whisper starts now, beside the silence check (two ffmpeg
